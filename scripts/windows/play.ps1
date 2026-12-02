@@ -3,8 +3,8 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\play.ps1
 #   ... -Ntsc -Scale 2
 #
-# -Ntsc forces 60 Hz timing. The PAL disc also has a 60 Hz switch in the game's
-# Options menu, which is the cleaner way to get it.
+# -Ntsc forces 60 Hz timing, which is the reliable way to get it: the switch in
+# the game's Options menu did not survive a restart in testing.
 
 param(
     [string]$Name = 'spyvsspy',
@@ -38,6 +38,22 @@ $env:PS2_WINDOW_TITLE = 'Spy vs. Spy'
 $runArgs = @('--disc', $iso, '--window', '--game-dir', $game, '--memcard', (Join-Path $game "$Name.ps2"), '--no-record')
 if ($Ntsc) { $runArgs += '--ntsc' }
 if ($Fullscreen) { $runArgs += '--fullscreen' }
+
+# A build made with -Widescreen needs both flags again at every start.
+if (Test-Path (Join-Path $game 'widescreen')) {
+    $runArgs += '--widescreen'
+    $patches = Join-Path $game 'patches.txt'
+    if (Test-Path $patches) { $runArgs += @('--patches', $patches) }
+}
+
+# A card the game has to format itself leaves the Spy Files screen waiting, so
+# make a formatted one when it is missing. An existing card is untouched.
+$card = Join-Path $game "$Name.ps2"
+$mcformat = Join-Path $Vendor 'scripts\mcformat.py'
+if ((-not (Test-Path $card)) -and (Test-Path $mcformat)) {
+    Write-Host '== making a formatted memory card'
+    & python $mcformat $card | Out-Null
+}
 
 Write-Host "== $(Split-Path -Leaf $iso)"
 & $run @runArgs

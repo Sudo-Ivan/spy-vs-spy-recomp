@@ -5,23 +5,28 @@ is picked up automatically when it is connected.
 
 ## Keyboard
 
-| Key | PlayStation 2 |
-| --- | --- |
-| `W` `A` `S` `D` | left stick |
-| arrow keys | d-pad |
-| `I` `J` `K` `L` | right stick (camera) |
-| `Space`, `Enter` | Cross |
-| `E` | Circle |
-| left mouse button | Square |
-| right mouse button | Triangle |
-| `F` | R1 (fire) |
-| `Shift` | L1 |
-| `R` | R2 |
-| `Q` | L2 |
-| `X` | L3 |
-| `C` | R3 |
-| `Esc` | Start |
-| `Tab`, `Backspace` | Select |
+| Key | PlayStation 2 | In a level |
+| --- | --- | --- |
+| `W` `A` `S` `D` | left stick | walk; a tap sneaks |
+| arrow keys | d-pad | menus |
+| `I` `J` `K` `L` | right stick | camera |
+| `Space`, `Enter` | Cross | jump |
+| `E`, middle mouse | Circle | pick a weapon |
+| `G` | Square | interact: doors, switches, pick up |
+| right mouse button | Triangle | pick a mine or trap |
+| `F`, left mouse button | R1 | attack, set a trap or mine |
+| `Shift`, Mouse X2 | L1 | target lock |
+| `R` | R2 | centre the camera |
+| `Q` | L2 | |
+| `X` | L3 | |
+| `C` | R3 | |
+| `Esc` | Start | pause |
+| `Tab`, `Backspace` | Select | objective (story mode), map (classic) |
+
+The mouse drives the camera by default (`mouse_stick = right`), and the left
+button attacks. Interact moved from the left button to `G` so one click cannot
+do both. A click has to last about one frame to register, which a real hand
+always does; automation that taps for a few milliseconds may be missed.
 
 Program keys, not game buttons: `F1` quick menu, `F2` picture look, `F5` quick
 save, `F8` quick load, `F9` problem report, `F11` fullscreen.
@@ -36,7 +41,9 @@ repository is copied in once as a starting point.
 Two settings worth knowing about:
 
 - `mouse_stick = right` turns the mouse into the camera and locks the pointer
-  in the window. `mouse_speed` and `mouse_deadzone` tune it.
+  in the window. `mouse_speed` and `mouse_deadzone` tune it. Speed 1 already
+  reaches a full stick at normal hand speed, so higher mostly shortens the
+  travel needed.
 - `scale = 2` renders at twice the internal resolution. `PS2_SCALE` overrides
   it for one run.
 
@@ -44,8 +51,12 @@ Two settings worth knowing about:
 
 The PAL disc runs at 50 Hz by default. `./scripts/play.sh --ntsc` measured 60.0
 fps with no visible cost on the test machine, so it is the recommended way to
-play this port. The game may also have its own 60 Hz switch in its Options menu;
-that screen has not been checked against this build.
+play this port. The game also has Options > Video Mode with `NTSC 60HZ` and
+`PROGRESSIVE SCAN`. Both switch the display live, but in testing the choice was
+not kept across a restart (the next boot came up PAL 50), and after keeping
+Progressive Scan the pad stopped answering on that screen until the program was
+restarted. `--ntsc` avoids both problems and gives the game 60 Hz timing from
+the first frame.
 
 ## Differs from a console
 

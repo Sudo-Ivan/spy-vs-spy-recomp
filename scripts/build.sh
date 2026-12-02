@@ -48,8 +48,18 @@ args=("$NAME" "$ISO" --native-only)
 [ "$WIDE" = 1 ] && args+=(--widescreen --pnach "$PNACH")
 [ -n "$FRAMES" ] && args=(--frames "$FRAMES" "${args[@]}")
 
+# A game folder with no key file has never been played, so the preset may go
+# in after the exploring run without overwriting anyone's bindings.
+FRESH=0
+[ -f "$VENDOR/games/$NAME/keys.ini" ] || FRESH=1
+
 printf '== recompiling and building %s\n' "$NAME"
 (cd "$VENDOR" && bash scripts/port.sh "${args[@]}")
+
+if [ "$FRESH" = 1 ] && [ -f "$ROOT/config/keys.ini" ]; then
+    cp "$ROOT/config/keys.ini" "$VENDOR/games/$NAME/keys.ini"
+    printf '== key preset in games/%s/keys.ini\n' "$NAME"
+fi
 
 printf '%s\n' "$ISO" > "$VENDOR/games/$NAME/source.txt"
 printf '%s\n' "$VENDOR" > "$ROOT/.vendor"

@@ -32,8 +32,9 @@ executable, no translated game code, no memory card. You bring your own copy.
 ./scripts/play.sh --ntsc
 ```
 
-`--ntsc` lifts the PAL cap from 50 to 60 fps. Measured numbers and the other
-settings are in [docs/status.md](docs/status.md).
+`--ntsc` lifts the PAL cap from 50 to 60 fps. The mouse drives the camera and
+the left button attacks; interact is `G`. Measured numbers, the video mode
+findings and the rest are in [docs/status.md](docs/status.md).
 
 With the 16:9 patch from the PCSX2 community:
 
@@ -41,7 +42,8 @@ With the 16:9 patch from the PCSX2 community:
 ./scripts/build.sh --iso "/path/to/game.iso" --widescreen
 ```
 
-Add it to the application menu, which makes one entry per build that exists:
+Add it to the application menu, which makes one entry per build that exists
+(both start with `--ntsc`):
 
 ```sh
 ./scripts/install-desktop.sh

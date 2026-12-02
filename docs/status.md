@@ -9,51 +9,75 @@ PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
 | --- | --- |
 | Boot to title | works |
 | Publisher logos and intro films | play, IPU decode works |
-| Key frame rate | 50.0 fps PAL, 60.0 fps with `--ntsc` |
-| Spy Files memory card | card is detected, formatted, and written |
+| Frame rate | 50.0 fps PAL, 60.0 fps with `--ntsc` |
+| Spy Files memory card | card is written, and a save loads: `LOAD SUCCESSFUL` |
 | Name entry screen | renders and takes input, L1 is backspace |
-| Main menu and hideout hub | render correctly |
-| Single player level | not loaded here yet |
-| Split screen multiplayer | not tested |
+| Main menu and options | render and take input |
+| Single player, story mode | reaches the hideout, tutorials play |
+| Mouse camera | right stick follows the mouse, pointer is locked |
+| Attack, interact, weapon wheel | R1, Square and Circle behave as the PS2 manual says |
+| Widescreen build | 16:9 frame, HUD fully inside it |
+| 2x resolution with sharp text | 60 fps in the hideout |
+| Quick save and quick load | F5 and F8 write and restore a 44 MB state |
 | Gamepad | not tested here, SDL mapping is automatic |
 
 The static pass found zero new entry points in its exploring run, so the
-translated code covers what the game executes on the way to the front end.
+translated code covers what the game executes through the front end and the
+first hideout.
 
 ## Measurements
 
-| Run | Frame rate | CPU | RAM |
-| --- | --- | --- | --- |
-| PAL, 1x | 50.0 fps | 27 to 42% | 233 to 258 MB |
-| `--ntsc`, 1x | 60.0 fps | 29 to 35% | 237 MB |
-| PAL, `--scale 2` | 50.0 fps | 27 to 34% | 380 to 391 MB |
+| Run | Frame rate | CPU | GPU | RAM |
+| --- | --- | --- | --- | --- |
+| PAL, 1x | 50.0 fps | 27 to 42% | 0 to 1% | 233 to 258 MB |
+| `--ntsc`, 1x | 60.0 fps | 29 to 39% | 0 to 1% | 234 to 250 MB |
+| PAL, `--scale 2` | 50.0 fps | 27 to 34% | 0 to 1% | 380 to 391 MB |
+| widescreen, `--ntsc`, `--scale 2`, sharp text | 60.0 fps | 42 to 63% | 1 to 2% | 255 to 264 MB |
+
+Memory varies with the scene. The 380 MB figure came from a front end run; the
+widescreen hideout run with the same 2x setting sat near 260 MB.
 
 A 202 second session delivered 201.9 s of sound with 0 dropped samples and 0
 buffer underruns, so audio is not a problem area.
 
-`--ntsc` is worth using: it lifts the PAL cap from 50 to 60 with no visible
-cost in the runs above. The game is also said to have its own 60 Hz switch in
-its Options menu, but I could not reach that screen (see below), so treat the
-runtime flag as the known-good route.
+## Video mode
 
-At 2x the frame rate did not move because the game is capped at 50; the cost is
-memory, about 150 MB more. On a weaker GPU expect the frame rate to fall before
-this machine does.
+`--ntsc` lifts the PAL cap from 50 to 60 and is the recommended route.
 
-## Open issue: the empty Spy Files screen
+The game also has Options > Video Mode with `NTSC 60HZ` and `PROGRESSIVE SCAN`.
+Both switch the display live and render correctly. Two problems showed up in
+testing:
 
-With a formatted card that holds no spy file, the game opens the Spy Files
-screen by itself. On that screen none of the buttons I tried did anything
-visible: Cross, Circle, Triangle, Start, the d-pad and left and right mouse
-clicks all left it unchanged. The character kept animating, so the game was
-running, not hung.
+- The choice is not kept. After keeping either one, the next start came up PAL
+  50 again, even with the same memory card and save.
+- After keeping Progressive Scan, the pad stopped answering on that screen and
+  only a restart brought it back. That may be a runtime bug or a quirk of the
+  automation used here; it was not chased further because `--ntsc` works.
 
-The way through, seen in an earlier run on a fresh card, is to accept the
-"create a new spy file" prompt, type a name and confirm the save. That path
-reached the name entry screen normally. If the empty screen turns out to be a
-real dead end, it is worth reproducing against PCSX2 and then reporting
-upstream, because it would be a pad or menu state bug in the runtime, not in
-this repository.
+## Memory cards
+
+The game only offers LOAD/CREATE/DELETE once the card is formatted. A blank
+card makes the Spy Files screen sit there with no working button, which looked
+like a hang on the first run. `play.sh` now makes a formatted card with
+upstream's `mcformat.py` when the card file is missing; it never touches an
+existing card. A created spy file saved and loaded back with `LOAD SUCCESSFUL`.
+
+## Controls that were checked in the hideout
+
+- The mouse turns the camera on the right stick, with the pointer locked.
+- `F` and the left mouse button swing the equipped weapon.
+- `G` is Square, interact. The game's own tutorial calls it "Interact".
+- `E` or the middle mouse button opens the weapon wheel (Circle).
+- `R` centres the camera, `Shift` and Mouse X2 are target lock.
+- A mouse click has to last about one frame. A click synthesised for 10 ms can
+  be missed, which matters for automation, not for a hand.
+
+## Widescreen and picture
+
+The 16:9 build was checked in the hideout: the frame is 16:9, the health,
+money and weapon HUD stay inside the frame, and the tutorial panels fit. With
+`--scale 2` and `PS2_SHARP_2D=1` the quick menu reports `2x (720p)` and
+`Text and menus: sharp`, and the frame rate stayed at 60 in that room.
 
 ## Known limits inherited from the recompiler
 
@@ -69,34 +93,33 @@ this repository.
 
 - `scripts/build.sh --widescreen` builds with the PCSX2 16:9 patch and records a
   marker, so `play.sh` and the menu entry pass `--widescreen --patches` every
-  time. The frame comes out 16:9 and the UI keeps its size; the HUD edges still
-  want a human eye on a real level.
-- `scripts/install-desktop.sh` adds one menu entry per build.
-- `scripts/play.sh --ntsc` and `--scale N` for the two settings worth changing
-  per session.
+  time.
+- `config/keys.ini` is now applied to a fresh game folder: mouse camera, left
+  button attack, `G` interact. An existing key file is never overwritten.
+- `scripts/play.sh` formats a missing memory card, and `--ntsc`, `--scale` and
+  `--dry-run` cover the settings worth changing per session.
+- `scripts/install-desktop.sh` adds one menu entry per build, both with
+  `--ntsc`.
 
 ## What to improve next
 
 ### Controls
 
-- Reproduce the empty Spy Files screen with a controller and with PCSX2, then
-  decide whether it is a runtime bug worth reporting.
-- Try `mouse_stick = right` in `games/<name>/keys.ini` as a camera. Unverified
-  in a level; it locks the pointer and pushes the right stick.
-- Fire is `F` (R1) today. Move it to the left mouse button once it is clear what
-  Square does in a level, since Square owns that button now.
+- Plug in a real controller and check the automatic SDL mapping, including the
+  right stick and the two triggers.
+- Try `mouse_speed` 2 or 3 if the camera feels slow; 1 already reaches a full
+  stick at normal hand speed.
 
 ### Graphics
 
-- Put the 16:9 build through a real level and check the HUD and subtitles at the
-  edges.
+- Walk into the first real level and check the widescreen HUD there, plus
+  subtitles and any 2D overlays at the edges.
 - Compare a level frame against PCSX2 with `--frame-at` plus replay, and report
   drawing differences upstream rather than patching them here.
-- `PS2_SHARP_2D` and the `F2` picture looks for the 2D art.
 
 ### Performance and memory
 
 - `--ntsc` unless a level misbehaves at 60.
-- `--scale 1` if a level drops frames; `2` costs about 150 MB of memory.
+- `--scale 1` if a level drops frames; `2` costs GPU time and some memory.
 - VU programs are compiled and cached in `games/<name>/vu1`, so the second start
   is faster than the first.

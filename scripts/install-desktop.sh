@@ -38,10 +38,10 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 mkdir -p "$APPS"
-entry spyvsspy-native.desktop "Spy vs. Spy" ""
+entry spyvsspy-native.desktop "Spy vs. Spy" " --ntsc"
 
 if [ -d "$VENDOR/build/native-spyvsspy-wide" ]; then
-    entry spyvsspy-native-wide.desktop "Spy vs. Spy (widescreen)" " --name spyvsspy-wide"
+    entry spyvsspy-native-wide.desktop "Spy vs. Spy (widescreen)" " --name spyvsspy-wide --ntsc"
 fi
 
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1 || true

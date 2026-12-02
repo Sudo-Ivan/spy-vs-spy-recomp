@@ -74,4 +74,14 @@ if [ "$DRY" = 1 ]; then
     printf '\n'
     exit 0
 fi
+
+# A card the game has to format itself leaves the Spy Files screen waiting, so
+# a missing card is made formatted here instead. An existing card is never
+# touched.
+CARD="$GAME/$NAME.ps2"
+if [ ! -f "$CARD" ] && [ -f "$VENDOR/scripts/mcformat.py" ]; then
+    printf '== making a formatted memory card\n'
+    python3 "$VENDOR/scripts/mcformat.py" "$CARD" >/dev/null
+fi
+
 exec "$RUN" "${run[@]}"
