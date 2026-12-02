@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Refuses to commit a disc image, a memory card, or anything built from them.
+# Installed by scripts/setup.sh through core.hooksPath=.githooks.
+#
+# A patch, a script or a note is fine. The game's code is not.
+
+set -e
+blocked=$(git diff --cached --name-only --diff-filter=ACM | grep -Ei \
+    '(^games?/|^vendor/|^generated/|^build/|^isos?/|\.(iso|bin|cue|img|elf|chd|cso|zip|7z|rar|ps2|mcd|mc2|sav|state|sstate|dmp|ppm|exe|dll|wasm|o|obj)$' || true)
+
+if [ -n "$blocked" ]; then
+    printf 'refusing to commit game data or build output:\n%s\n\n' "$blocked" >&2
+    printf 'The repository ships no disc and no translated game code.\n' >&2
+    exit 1
+fi

@@ -1,0 +1,65 @@
+# This repository ships no game data. Everything below is either your own
+# disc, something built from it, or a build artifact.
+
+# The recompiler, cloned at a pinned commit by scripts/setup.sh
+/vendor/
+
+# Game folders port.sh makes: extracted ELF, modules, VU programs, keys.ini
+/games/
+
+# Translated C++ and the built program. This is the game's code.
+/generated/
+/build/
+/dist/
+/wt/
+
+# Disc images, in any container
+*.iso
+*.bin
+*.cue
+*.img
+*.elf
+*.chd
+*.cso
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+/isos/
+
+# Memory cards, save states, RAM dumps
+*.ps2
+*.mcd
+*.mc2
+*.sav
+*.state
+*.sstate
+*.dmp
+
+# Screenshots, recordings and logs of a running game
+*.ppm
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.webp
+*.mp4
+*.webm
+*.mkv
+*.log
+/shots/
+/states/
+
+# Compiler output
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+*.wasm
+
+__pycache__/
+*.pyc
