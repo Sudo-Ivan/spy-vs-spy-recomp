@@ -29,14 +29,28 @@ executable, no translated game code, no memory card. You bring your own copy.
 ```sh
 ./scripts/setup.sh
 ./scripts/build.sh --iso "/path/to/Spy vs. Spy (Europe).iso"
-./scripts/play.sh
+./scripts/play.sh --ntsc
 ```
+
+`--ntsc` lifts the PAL cap from 50 to 60 fps. Measured numbers and the other
+settings are in [docs/status.md](docs/status.md).
 
 With the 16:9 patch from the PCSX2 community:
 
 ```sh
 ./scripts/build.sh --iso "/path/to/game.iso" --widescreen
 ```
+
+Add it to the application menu, which makes one entry per build that exists:
+
+```sh
+./scripts/install-desktop.sh
+./scripts/install-desktop.sh --remove
+```
+
+The first build records which recompiler clone it used in `.vendor`, so
+`play.sh` and the menu entry find the same build even if you keep the clone
+somewhere else.
 
 ## Build and play on Windows
 

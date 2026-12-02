@@ -9,8 +9,14 @@ UPSTREAM="https://github.com/exoteric33/ps2-native-recomp.git"
 PIN="157e1781de61c1b338986a8f6350024838c048f1"
 
 # Set PS2RECOMP_DIR to reuse a clone you already have (for example one that is
-# already built). Everything lives there: tools, generated code, builds, games.
-VENDOR="${PS2RECOMP_DIR:-$ROOT/vendor/ps2-native-recomp}"
+# already built). Otherwise the path build.sh last used is read from .vendor,
+# and failing that a fresh clone goes in vendor/. Everything lives there:
+# tools, generated code, builds, games.
+VENDOR="${PS2RECOMP_DIR:-}"
+if [ -z "$VENDOR" ] && [ -f "$ROOT/.vendor" ]; then
+    VENDOR="$(cat "$ROOT/.vendor")"
+fi
+[ -n "$VENDOR" ] || VENDOR="$ROOT/vendor/ps2-native-recomp"
 
 # The name port.sh uses for its folders: games/<name>, build/native-<name>.
 NAME="spyvsspy"

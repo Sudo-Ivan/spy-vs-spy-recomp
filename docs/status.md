@@ -1,21 +1,59 @@
 # Status
 
-Verified on 2026-12-02 on Linux (CachyOS, Ryzen 9 5900X, RX 6800 XT), PAL disc
-`SLES-53078` v1.01, recompiler pin `157e178`:
+Measured on 2026-12-02 on Linux (CachyOS, Ryzen 9 5900X, RX 6800 XT, Vulkan),
+PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
+
+## What works
 
 | Area | Result |
 | --- | --- |
-| Boot to title | works, 50 fps, about 250 MB RAM |
+| Boot to title | works |
 | Publisher logos and intro films | play, IPU decode works |
-| Spy Files memory card screen | works, card is read and written |
-| Main menu and the hideout hub | render correctly, keyboard input works |
-| Single player level | not yet loaded by me; the tester's job |
+| Key frame rate | 50.0 fps PAL, 60.0 fps with `--ntsc` |
+| Spy Files memory card | card is detected, formatted, and written |
+| Name entry screen | renders and takes input, L1 is backspace |
+| Main menu and hideout hub | render correctly |
+| Single player level | not loaded here yet |
 | Split screen multiplayer | not tested |
 | Gamepad | not tested here, SDL mapping is automatic |
 
-The build went through the static pass with zero new entry points found in the
-exploring run, which is a good sign that the translated code covers what the
-game executes.
+The static pass found zero new entry points in its exploring run, so the
+translated code covers what the game executes on the way to the front end.
+
+## Measurements
+
+| Run | Frame rate | CPU | RAM |
+| --- | --- | --- | --- |
+| PAL, 1x | 50.0 fps | 27 to 42% | 233 to 258 MB |
+| `--ntsc`, 1x | 60.0 fps | 29 to 35% | 237 MB |
+| PAL, `--scale 2` | 50.0 fps | 27 to 34% | 380 to 391 MB |
+
+A 202 second session delivered 201.9 s of sound with 0 dropped samples and 0
+buffer underruns, so audio is not a problem area.
+
+`--ntsc` is worth using: it lifts the PAL cap from 50 to 60 with no visible
+cost in the runs above. The game is also said to have its own 60 Hz switch in
+its Options menu, but I could not reach that screen (see below), so treat the
+runtime flag as the known-good route.
+
+At 2x the frame rate did not move because the game is capped at 50; the cost is
+memory, about 150 MB more. On a weaker GPU expect the frame rate to fall before
+this machine does.
+
+## Open issue: the empty Spy Files screen
+
+With a formatted card that holds no spy file, the game opens the Spy Files
+screen by itself. On that screen none of the buttons I tried did anything
+visible: Cross, Circle, Triangle, Start, the d-pad and left and right mouse
+clicks all left it unchanged. The character kept animating, so the game was
+running, not hung.
+
+The way through, seen in an earlier run on a fresh card, is to accept the
+"create a new spy file" prompt, type a name and confirm the save. That path
+reached the name entry screen normally. If the empty screen turns out to be a
+real dead end, it is worth reproducing against PCSX2 and then reporting
+upstream, because it would be a pad or menu state bug in the runtime, not in
+this repository.
 
 ## Known limits inherited from the recompiler
 
@@ -27,42 +65,38 @@ game executes.
 - Drawing follows the Graphics Synthesizer as far as it is understood. Wrong
   pictures are possible.
 
+## What was added to the port
+
+- `scripts/build.sh --widescreen` builds with the PCSX2 16:9 patch and records a
+  marker, so `play.sh` and the menu entry pass `--widescreen --patches` every
+  time. The frame comes out 16:9 and the UI keeps its size; the HUD edges still
+  want a human eye on a real level.
+- `scripts/install-desktop.sh` adds one menu entry per build.
+- `scripts/play.sh --ntsc` and `--scale N` for the two settings worth changing
+  per session.
+
 ## What to improve next
 
 ### Controls
 
-- Test `mouse_stick = right` as a camera and make it the default if it feels
-  right. It is the single biggest comfort change for a third person game.
-- Decide whether fire belongs on the left mouse button rather than `F`, and
-  whether Square needs its own key once the game's bindings are mapped.
-- Map a controller layout explicitly in `gamecontrollerdb.txt` if the DualShock
-  or Xbox pad comes up wrong.
-- Analogue stick curves and deadzone for the keyboard are not a thing, but pad
-  deadzone in keys.ini can still be tuned.
+- Reproduce the empty Spy Files screen with a controller and with PCSX2, then
+  decide whether it is a runtime bug worth reporting.
+- Try `mouse_stick = right` in `games/<name>/keys.ini` as a camera. Unverified
+  in a level; it locks the pointer and pushes the right stick.
+- Fire is `F` (R1) today. Move it to the left mouse button once it is clear what
+  Square does in a level, since Square owns that button now.
 
 ### Graphics
 
-- Ship the 16:9 patch by default and check the HUD against a real 4:3 frame.
-- `PS2_SCALE=2` plus the `F2` picture looks, and `PS2_SHARP_2D` for the 2D art.
-- Compare frames against PCSX2 renders of the same scene to find drawing bugs
-  worth reporting upstream. The runtime has `--frame-at` and a replay feature
-  for exactly this.
+- Put the 16:9 build through a real level and check the HUD and subtitles at the
+  edges.
+- Compare a level frame against PCSX2 with `--frame-at` plus replay, and report
+  drawing differences upstream rather than patching them here.
+- `PS2_SHARP_2D` and the `F2` picture looks for the 2D art.
 
 ### Performance and memory
 
-- The game's own Options menu has a 60 Hz switch. Use it: it lifts the cap from
-  50 to 60 fps without touching the recompiler.
-- `PS2_SCALE=1` for speed, `2` for looks.
-- VU programs are compiled and cached in `games/<name>/vu1`, so the second
-  start is faster than the first.
-- Upstream has a `Make it faster` option in the quick menu. Check what it
-  changes before shipping a default.
-- Memory sits around 250 MB; nothing here needs work unless a level load spikes.
-
-### Packaging
-
-- A single launcher per OS that finds the ISO, remembers widescreen and scale,
-  and starts the program.
-- A desktop entry on Linux, a shortcut on Windows.
-- Bundle the built program next to its disc image so the folder can be moved
-  to another PC, which the runtime already supports.
+- `--ntsc` unless a level misbehaves at 60.
+- `--scale 1` if a level drops frames; `2` costs about 150 MB of memory.
+- VU programs are compiled and cached in `games/<name>/vu1`, so the second start
+  is faster than the first.

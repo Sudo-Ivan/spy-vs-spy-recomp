@@ -31,6 +31,7 @@ if ! git -C "$VENDOR" cat-file -e "$PIN^{commit}" 2>/dev/null; then
 fi
 git -C "$VENDOR" checkout --quiet "$PIN"
 printf '== recompiler at %s\n' "$(git -C "$VENDOR" rev-parse --short HEAD)"
+printf '%s\n' "$VENDOR" > "$ROOT/.vendor"
 
 # Local changes we carry on top of upstream, if any. Patches stay as text so
 # the repository never contains translated game code.

@@ -52,5 +52,9 @@ printf '== recompiling and building %s\n' "$NAME"
 (cd "$VENDOR" && bash scripts/port.sh "${args[@]}")
 
 printf '%s\n' "$ISO" > "$VENDOR/games/$NAME/source.txt"
+printf '%s\n' "$VENDOR" > "$ROOT/.vendor"
+if [ "$WIDE" = 1 ]; then
+    : > "$VENDOR/games/$NAME/widescreen"
+fi
 
 printf '\ndone. play it with:\n  ./scripts/play.sh%s\n' "$([ "$WIDE" = 1 ] && printf ' --widescreen' || true)"

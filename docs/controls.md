@@ -40,6 +40,13 @@ Two settings worth knowing about:
 - `scale = 2` renders at twice the internal resolution. `PS2_SCALE` overrides
   it for one run.
 
+## Video mode
+
+The PAL disc runs at 50 Hz by default. `./scripts/play.sh --ntsc` measured 60.0
+fps with no visible cost on the test machine, so it is the recommended way to
+play this port. The game may also have its own 60 Hz switch in its Options menu;
+that screen has not been checked against this build.
+
 ## Differs from a console
 
 - No analogue button pressure. The pad is digital on the keyboard side.

@@ -4,6 +4,9 @@
 # The recompiler, cloned at a pinned commit by scripts/setup.sh
 /vendor/
 
+# Which clone the last build used, so play.sh and the menu entry agree
+/.vendor
+
 # Game folders port.sh makes: extracted ELF, modules, VU programs, keys.ini
 /games/
 

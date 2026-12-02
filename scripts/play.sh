@@ -10,6 +10,7 @@
 #                   has a 60 Hz switch in the game's Options menu
 #   --scale N       internal resolution, 1 is 480p. 2 costs GPU time
 #   --fullscreen
+#   --dry-run       print the command instead of starting the game
 #
 # Input starts in the game window. If keys do nothing, click the window once:
 # X11 sends the keyboard to whichever window has focus.
@@ -19,6 +20,7 @@
 NTSC=0
 SCALE=""
 FULL=0
+DRY=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -26,6 +28,7 @@ while [ $# -gt 0 ]; do
         --ntsc) NTSC=1 ;;
         --scale) SCALE="${2:?--scale needs a number}"; shift ;;
         --fullscreen) FULL=1 ;;
+        --dry-run) DRY=1 ;;
         -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) die "unknown option $1" ;;
     esac
@@ -58,5 +61,17 @@ run=(--disc "$ISO" --window --game-dir "$GAME" --memcard "$GAME/$NAME.ps2" --no-
 [ "$NTSC" = 1 ] && run+=(--ntsc)
 [ "$FULL" = 1 ] && run+=(--fullscreen)
 
+# A build made with --widescreen needs both flags at every start: one tells the
+# game the TV is 16:9, the other puts the patch back in memory.
+if [ -f "$GAME/widescreen" ]; then
+    run+=(--widescreen)
+    [ -f "$GAME/patches.txt" ] && run+=(--patches "$GAME/patches.txt")
+fi
+
 printf '== %s\n' "$(basename "$ISO")"
+if [ "$DRY" = 1 ]; then
+    printf '%q ' "$RUN" "${run[@]}"
+    printf '\n'
+    exit 0
+fi
 exec "$RUN" "${run[@]}"
