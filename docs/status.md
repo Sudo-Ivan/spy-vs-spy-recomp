@@ -1,7 +1,7 @@
 # Status
 
-Measured on 2026-12-02 on Linux (CachyOS, Ryzen 9 5900X, RX 6800 XT, Vulkan),
-PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
+Measured on 2026-12-02 and 2026-12-03 on Linux (CachyOS, Ryzen 9 5900X,
+RX 6800 XT, Vulkan), PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
 
 ## What works
 
@@ -19,6 +19,9 @@ PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
 | Widescreen build | 16:9 frame, HUD fully inside it |
 | 2x resolution with sharp text | 60 fps in the hideout |
 | Quick save and quick load | F5 and F8 write and restore a 44 MB state |
+| Full playthrough | not tested beyond the first hideout |
+| Local two-player split screen | untested |
+| LAN and online multiplayer | not possible, see below |
 | Gamepad | not tested here, SDL mapping is automatic |
 
 The static pass found zero new entry points in its exploring run, so the
@@ -62,6 +65,20 @@ like a hang on the first run. `play.sh` now makes a formatted card with
 upstream's `mcformat.py` when the card file is missing; it never touches an
 existing card. A created spy file saved and loaded back with `LOAD SUCCESSFUL`.
 
+## Multiplayer and networking
+
+The runtime opens two controller ports and has no multitap. Local split screen
+with two controllers is the only multiplayer path, and it has not been tested.
+
+The LAN option cannot work. In the game it reports that it cannot find a
+network configuration on the memory card, but the missing file is not the
+cause. The runtime has no network adapter (DEV9) emulation, so the game has no
+interface to configure and nothing to send traffic through. Supplying the file
+would only move the failure one step later. LAN, online and link modes are out
+of scope until upstream implements DEV9.
+
+Three or four local players are also out until upstream implements a multitap.
+
 ## Controls that were checked in the hideout
 
 - The mouse turns the camera on the right stick, with the pointer locked.
@@ -93,7 +110,8 @@ money and weapon HUD stay inside the frame, and the tutorial panels fit. With
 
 - `scripts/build.sh --widescreen` builds with the PCSX2 16:9 patch and records a
   marker, so `play.sh` and the menu entry pass `--widescreen --patches` every
-  time.
+  time. The patch is downloaded at build time from a pinned PCSX2 commit and
+  checked against a SHA-256; `--pnach` takes a local copy.
 - `config/keys.ini` is now applied to a fresh game folder: mouse camera, left
   button attack, `G` interact. An existing key file is never overwritten.
 - `scripts/play.sh` formats a missing memory card, and `--ntsc`, `--scale` and
@@ -102,6 +120,14 @@ money and weapon HUD stay inside the frame, and the tutorial panels fit. With
   `--ntsc`.
 
 ## What to improve next
+
+### Coverage
+
+- Play Story mode to the end, then Modern and Classic. Note crashes, missing
+  graphics, broken saves and level transitions.
+- Test local split screen with two controllers.
+- Run setup and build from a fresh clone, and run the Windows scripts on a
+  Windows machine.
 
 ### Controls
 

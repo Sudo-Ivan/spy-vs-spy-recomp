@@ -8,7 +8,9 @@
 #   --iso PATH       your disc image: .iso, .zip or .7z (required)
 #   --name NAME      folder name, default spyvsspy
 #   --widescreen     build with the PCSX2 16:9 patch and tell the game the TV is 16:9
+#   --pnach PATH     use this widescreen patch instead of downloading it
 #   --frames N       frames per exploring run, upstream default 3600
+#   --dry-run        check the disc and print the build command, then stop
 #
 # The build takes roughly 10 to 30 minutes on a desktop. It writes only inside
 # the vendored recompiler folder; this repository stays free of game data.
@@ -18,14 +20,18 @@
 ISO=""
 WIDE=0
 FRAMES=""
+PNACH_PATH=""
+DRY=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --iso) ISO="${2:?--iso needs a path}"; shift ;;
         --name) NAME="${2:?--name needs a value}"; shift ;;
         --widescreen) WIDE=1 ;;
+        --pnach) PNACH_PATH="${2:?--pnach needs a path}"; shift ;;
         --frames) FRAMES="${2:?--frames needs a number}"; shift ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        --dry-run) DRY=1 ;;
+        -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
         *) die "unknown option $1" ;;
     esac
     shift
@@ -44,9 +50,30 @@ python3 "$ROOT/scripts/verify-disc.py" "$ISO" || die "the disc check failed, not
 [ -d "$VENDOR/.git" ] || "$ROOT/scripts/setup.sh"
 [ -x "$VENDOR/build/tools/eerecomp" ] || (cd "$VENDOR" && bash scripts/setup.sh --native-only)
 
+if [ -n "$PNACH_PATH" ] && [ "$WIDE" != 1 ]; then
+    die "--pnach only applies with --widescreen"
+fi
+
+if [ "$WIDE" = 1 ]; then
+    if [ -n "$PNACH_PATH" ]; then
+        [ -f "$PNACH_PATH" ] || die "$PNACH_PATH: no such file"
+        PNACH="$PNACH_PATH"
+    else
+        fetch_pnach "$PNACH_CACHE"
+        PNACH="$PNACH_CACHE"
+    fi
+fi
+
 args=("$NAME" "$ISO" --native-only)
 [ "$WIDE" = 1 ] && args+=(--widescreen --pnach "$PNACH")
 [ -n "$FRAMES" ] && args=(--frames "$FRAMES" "${args[@]}")
+
+if [ "$DRY" = 1 ]; then
+    printf 'would run in %s:\n  bash scripts/port.sh' "$VENDOR"
+    printf ' %q' "${args[@]}"
+    printf '\n'
+    exit 0
+fi
 
 # A game folder with no key file has never been played, so the preset may go
 # in after the exploring run without overwriting anyone's bindings.

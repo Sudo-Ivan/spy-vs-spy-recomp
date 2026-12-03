@@ -29,12 +29,15 @@
 *.rar
 *.tar
 *.gz
+*.tgz
 /isos/
 
 # Memory cards, save states, RAM dumps
 *.ps2
 *.mcd
 *.mc2
+*.psu
+*.psv
 *.sav
 *.state
 *.sstate

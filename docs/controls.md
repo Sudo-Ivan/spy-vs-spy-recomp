@@ -61,5 +61,9 @@ the first frame.
 ## Differs from a console
 
 - No analogue button pressure. The pad is digital on the keyboard side.
-- No multitap, so four-player local play is out for now.
-- No network adapter, so the online modes cannot work.
+- No multitap, so three or four local players are out. Two controllers are
+  supported.
+- No network adapter, so LAN and online modes cannot work. The game may ask for
+  a network configuration on the memory card; there is no network hardware for
+  that configuration to use.
+- No light gun and no camera.

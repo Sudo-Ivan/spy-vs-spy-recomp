@@ -6,7 +6,7 @@
 
 set -e
 blocked=$(git diff --cached --name-only --diff-filter=ACM | grep -Ei \
-    '(^games?/|^vendor/|^generated/|^build/|^isos?/|\.(iso|bin|cue|img|elf|chd|cso|zip|7z|rar|ps2|mcd|mc2|sav|state|sstate|dmp|ppm|exe|dll|wasm|o|obj)$)' || true)
+    '(^games?/|^vendor/|^generated/|^build/|^dist/|^isos?/|^shots/|^states/|\.(iso|bin|cue|img|elf|chd|cso|zip|7z|rar|tar|gz|tgz|ps2|mcd|mc2|psu|psv|sav|state|sstate|dmp|ppm|png|jpe?g|bmp|webp|mp4|webm|mkv|log|exe|dll|wasm|o|obj)$)' || true)
 
 if [ -n "$blocked" ]; then
     printf 'refusing to commit game data or build output:\n%s\n\n' "$blocked" >&2

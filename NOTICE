@@ -1,0 +1,55 @@
+# Notices
+
+This repository contains original build scripts, documentation and a key
+preset. It does not contain the game, any part of the game's executable,
+translated game code, a disc image, a memory card or a save state.
+
+The MIT license in [LICENSE](LICENSE) covers the original files in this
+repository. It does not cover the game or the third-party work below.
+
+## ps2-native-recomp
+
+https://github.com/exoteric33/ps2-native-recomp
+
+MIT license. Copyright Samir Nuri and the ps2-native-recomp authors.
+The recompiler is cloned at build time at a pinned commit and is not included
+in this repository. Its own license and notices apply to it.
+
+## ps2-web-recomp
+
+https://github.com/snuri00/ps2-web-recomp
+
+MIT license. Copyright Samir Nuri. The project above grew out of this one.
+
+## Widescreen patch
+
+The `--widescreen` build uses `SLES-53078_6A31FB5C.pnach` from the PCSX2 patch
+repository:
+
+https://github.com/PCSX2/pcsx2_patches
+
+The file is not included in this repository. `build.sh` and `build.ps1`
+download it from commit `9390265b07318fa491c91209b86cca17ccf78820` and check
+SHA-256 `a573eff94a3f7dc3b3648d3983e62f4e83e08252412b04776287b587c506e3c5`, or
+accept a local copy with `--pnach` on Linux or `-Pnach` on Windows. The patch
+repository does not state a license for individual patch files as of December
+2026; it is used here as a three-line interoperability patch with attribution,
+and it is not covered by the MIT license above.
+
+## Dependencies fetched by the recompiler
+
+The recompiler's setup downloads its own build dependencies, including
+wgpu-native, SDL2 and LLVM/MinGW tooling. Those are not distributed here. See
+the upstream project for their licenses and notices.
+
+## Trademarks
+
+PlayStation and PS2 are trademarks of Sony Interactive Entertainment.
+
+Spy vs. Spy, MAD and related marks are the property of their respective
+owners, including DC Comics, E.C. Publications and Warner Bros. Discovery.
+Global Star Software published the game and Vicious Cycle Software developed
+it.
+
+This project is not affiliated with, sponsored by or endorsed by any of those
+companies.

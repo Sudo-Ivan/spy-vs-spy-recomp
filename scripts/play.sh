@@ -6,8 +6,8 @@
 #
 # Options
 #   --name NAME     folder name, default spyvsspy
-#   --ntsc          force NTSC timing for this run (60 Hz); the PAL disc also
-#                   has a 60 Hz switch in the game's Options menu
+#   --ntsc          force NTSC timing for this run (60 Hz); the in-game switch
+#                   did not survive a restart in testing
 #   --scale N       internal resolution, 1 is 480p. 2 costs GPU time
 #   --fullscreen
 #   --dry-run       print the command instead of starting the game
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
         --scale) SCALE="${2:?--scale needs a number}"; shift ;;
         --fullscreen) FULL=1 ;;
         --dry-run) DRY=1 ;;
-        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
         *) die "unknown option $1" ;;
     esac
     shift

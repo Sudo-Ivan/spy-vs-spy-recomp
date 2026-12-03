@@ -1,0 +1,9 @@
+# Keep shell scripts and Python line endings stable when checked out on
+# Windows. PowerShell and PowerShell Core both read LF files.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf
+*.patch text eol=lf
+*.md text eol=lf
+*.ini text eol=lf
