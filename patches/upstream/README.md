@@ -1,16 +1,20 @@
 # Patches to the recompiler
 
 Drop `*.patch` files here and `scripts/setup.sh` applies them to the vendored
-recompiler after checking out the pinned commit. This keeps control, graphics
+recompiler after checking out the pinned commit. This keeps runtime, control
 and performance changes as reviewable text instead of a copy of someone else's
 source tree.
 
-Make one from a changed vendor tree with:
+The network adapter change (DEV9 with the SPEED/SMAP Ethernet chip and the host
+relay) lives in `0001-network-adapter.patch`. Regenerate it from a vendor tree
+that has the change with:
 
 ```
-cd vendor/ps2-native-recomp
-git diff > ../../patches/upstream/01-my-change.patch
+./scripts/export-patches.sh
 ```
+
+It uses `git diff` inside `vendor/`, including files the change adds, and
+writes the patch here. `--check` lists what would go in without writing it.
 
 Two things to keep in mind:
 

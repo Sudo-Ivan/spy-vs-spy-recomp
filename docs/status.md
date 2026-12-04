@@ -7,7 +7,7 @@ RX 6800 XT, Vulkan), PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
 
 | Area | Result |
 | --- | --- |
-| Boot to title | works |
+| Boot to title | works; Start skips the films (about 4 000 frames instead of 16 000) |
 | Publisher logos and intro films | play, IPU decode works |
 | Frame rate | 50.0 fps PAL, 60.0 fps with `--ntsc` |
 | Spy Files memory card | card is written, and a save loads: `LOAD SUCCESSFUL` |
@@ -21,7 +21,7 @@ RX 6800 XT, Vulkan), PAL disc `SLES-53078` v1.01, recompiler pin `157e178`.
 | Quick save and quick load | F5 and F8 write and restore a 44 MB state |
 | Full playthrough | not tested beyond the first hideout |
 | Local two-player split screen | untested |
-| LAN and online multiplayer | not possible, see below |
+| LAN and online multiplayer | adapter and lobby work; the session list stays empty |
 | Gamepad | not tested here, SDL mapping is automatic |
 
 The static pass found zero new entry points in its exploring run, so the
@@ -67,17 +67,82 @@ existing card. A created spy file saved and loaded back with `LOAD SUCCESSFUL`.
 
 ## Multiplayer and networking
 
-The runtime opens two controller ports and has no multitap. Local split screen
-with two controllers is the only multiplayer path, and it has not been tested.
+The runtime emulates the network adapter, so the game's own IOP drivers work.
+DEV9 answers the interface probes, a 93C46 EEPROM behind the SPEED chip holds
+the MAC address and its checksum, the PHY brings the link up a second after a
+reset, and the SMAP Ethernet part has a register file, TX and RX FIFOs and
+buffer descriptor rings. `DEV9.IRX`, `ENT_DEVM.IRX`, `ENT_SMAP.IRX`,
+`EENETCTL.IRX` and `EZNETCTL.IRX` load unmodified and bring up the game's own
+IP stack.
 
-The LAN option cannot work. In the game it reports that it cannot find a
-network configuration on the memory card, but the missing file is not the
-cause. The runtime has no network adapter (DEV9) emulation, so the game has no
-interface to configure and nothing to send traffic through. Supplying the file
-would only move the failure one step later. LAN, online and link modes are out
-of scope until upstream implements DEV9.
+The adapter's own `DEV9.IRX` runs a loopback self test before it hands the SMAP
+over to `ENT_SMAP`. That test sets `SMAP_R_BD_MODE` to byte-swapped descriptors,
+writes a 1514-byte counter pattern through the TX FIFO and waits for `RXEND`,
+`TXEND` and `TXDNV`. The emulation used to read descriptors little-endian only,
+misread the test's length as 59909 bytes, never looped the frame back and failed
+with `dev9: smap initialization failed, 6`; the game then continued without an
+adapter. Following `BD_MODE` fixed that, so a cold boot now initialises the
+adapter, reads `PS2_MAC` from the EEPROM and transmits with it. The earlier work
+that only worked from a save state was working around this.
 
-Three or four local players are also out until upstream implements a multitap.
+Receive took a second bug. Frames were written into the RX buffer descriptors
+and `RXEND` was raised, but the driver never looked at them: it only walks its
+ring while `SMAP_R_RXFIFO_FRAME_CNT` (0xF3C) is above zero, and the emulation
+never counted a frame. The ring was also filled at the first free descriptor
+instead of in order, while the driver reads one descriptor per frame and stops
+at the first one it has not been given; after the first frame it would wait for
+an entry that never came. With the count kept and the ring walked in order, the
+driver now consumes what arrives: a trace of 15 injected ARP requests shows 15
+`SMAP_R_RXFIFO_FRAME_DEC` writes.
+
+Frames do not go to a wire. A small UDP relay (port 36543 by default) carries
+them between copies. Each copy sends every frame once to its peer list
+(`255.255.255.255` by default) and accepts frames from other copies; its own
+are recognised by an 8-byte instance id and dropped. The older default sent to
+both `255.255.255.255` and `127.255.255.255`, which delivered every frame twice
+on one machine. Across machines the copies share the port or name each other
+with `PS2_NET_PEERS`.
+
+What was checked:
+
+- Settings: with `PS2_NETCNF_DIR` set, `mc0:/BWNETCNF/...` is served from a
+  host folder, and the game enters the LAN flow instead of reporting that it
+  cannot find a network configuration.
+- Adapter: a cold boot (no save state) initialises SMAP, and `ent_smap` reports
+  `PHY chip: DP83846A1` and `100BaseTX Full Duplex Mode without Flow Control`.
+- MAC: with `PS2_MAC=02:00:00:00:00:51` the driver caches that address and the
+  game transmits frames whose source is `02:00:00:00:00:51`.
+- Traffic: on `CURRENT GAMES` each copy broadcasts an 18-byte UDP packet to
+  `192.168.80.255:1001` every two seconds, and two copies with different
+  addresses both send and both receive.
+- Receive: the IOP driver takes frames out of the RX ring (the defect above),
+  including ARP requests sent from the host with a small packet injector.
+- Lobby: both copies reach `CURRENT GAMES`, and a host reaches CREATE LAN GAME
+  and the PLAYERS countdown.
+
+**Joining is not solved.** Two copies exchange the two-second probe, but a
+hosted session never appears in the other copy's `CURRENT GAMES` list, and the
+host transmits nothing at all once it leaves `CURRENT GAMES` for the PLAYERS
+screen. The probe payload is the same on both copies and carries no session
+information, so the list must come from a message the host never sends.
+
+The frames do reach the driver, and stop there. An ARP request for the
+console's own address gets no reply, and a run with `--trace-iop` shows the EE
+never calls the EENET modules' RPC servers (`ENT_SMAP`'s two servers are
+registered and never called) and no SIF DMA to the EE happens while frames
+arrive. So the missing piece is between the IOP driver and the game's EE-side
+network stack; the adapter side is no longer the suspect. LAN play stops at the
+lobby until that handover is understood.
+
+Limits: each copy needs its own address and MAC (`PS2_MAC`, or the last octet
+of `--lan`). A save state carries the MAC of the console it was made on. The
+relay is a hub with no switching, NAT or IPv6, and it only carries frames the
+game itself sends.
+
+The ONLINE menu needed Take-Two's matchmaking service and cannot work.
+
+Three or four local players also need a multitap, which the runtime does not
+emulate.
 
 ## Controls that were checked in the hideout
 
@@ -102,7 +167,7 @@ money and weapon HUD stay inside the frame, and the tutorial panels fit. With
 - No memory protection or fault handling, so a game that relies on a crash
   behaves differently.
 - Code patched into RAM at runtime does not affect translated code.
-- No network adapter, multitap, light guns or camera.
+- No multitap, light guns or camera. The network adapter is emulated (see above).
 - Drawing follows the Graphics Synthesizer as far as it is understood. Wrong
   pictures are possible.
 

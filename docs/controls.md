@@ -63,7 +63,7 @@ the first frame.
 - No analogue button pressure. The pad is digital on the keyboard side.
 - No multitap, so three or four local players are out. Two controllers are
   supported.
-- No network adapter, so LAN and online modes cannot work. The game may ask for
-  a network configuration on the memory card; there is no network hardware for
-  that configuration to use.
+- The network adapter is emulated, so the LAN screens appear and the game
+  needs network settings. `scripts/play.sh --lan ADDRESS` writes them. Joining
+  a hosted game does not work yet; see [Multiplayer](../README.md#multiplayer).
 - No light gun and no camera.

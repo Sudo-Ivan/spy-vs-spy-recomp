@@ -1,0 +1,1648 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b7ba60a..c682aa6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -100,6 +100,8 @@ else()
+         runtime/src/iop/kernel.cpp
+         runtime/src/iop/libs.cpp
+         runtime/src/iop/hw.cpp
++        runtime/src/iop/dev9.cpp
++        runtime/src/iop/net.cpp
+         runtime/src/iop/spu2.cpp
+         runtime/src/iop/sio2.cpp
+         runtime/src/iop/io.cpp
+diff --git a/runtime/src/iop/cpu.cpp b/runtime/src/iop/cpu.cpp
+index e4ee15e..65f88ac 100644
+--- a/runtime/src/iop/cpu.cpp
++++ b/runtime/src/iop/cpu.cpp
+@@ -37,7 +37,12 @@ void probe(const Cpu &c, std::uint32_t pc) {
+     std::fprintf(stderr, "[iop-probe] 0x%08X a0 %08X a1 %08X a2 %08X a3 %08X v0 %08X v1 %08X s0 %08X s1 %08X ra %08X thread %d time %llu\n", pc, c.r[4], c.r[5], c.r[6],
+                  c.r[7], c.r[2], c.r[3], c.r[16], c.r[17], c.r[31], t ? t->id : 0, static_cast<unsigned long long>(kernel::now()));
+     static const char *reg = std::getenv("PS2_IOP_PROBE_MEM");
+-    if (reg) {
++    if (reg && *reg == '@') {  // a fixed address, for looking at a module's own data
++        const std::uint32_t base = phys(static_cast<std::uint32_t>(std::strtoul(reg + 1, nullptr, 16)));
++        std::fprintf(stderr, "[iop-probe]   @%s:", reg + 1);
++        for (std::uint32_t i = 0; i < 16; ++i) std::fprintf(stderr, " %08X", ram32(base + i * 4));
++        std::fprintf(stderr, "\n");
++    } else if (reg) {
+         const std::uint32_t base = phys(c.r[std::atoi(reg) & 31]);
+         if (base + 64 <= kRamSize) {
+             std::fprintf(stderr, "[iop-probe]   r%s:", reg);
+diff --git a/runtime/src/iop/dev9.cpp b/runtime/src/iop/dev9.cpp
+new file mode 100644
+index 0000000..a7daf9a
+--- /dev/null
++++ b/runtime/src/iop/dev9.cpp
+@@ -0,0 +1,595 @@
++#include "dev9.hpp"
++
++#include "hw.hpp"
++#include "kernel.hpp"
++#include "net.hpp"
++
++#include "ps2/state.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++
++// The network adapter side of DEV9: the interface registers the IOP driver
++// probes, and the SPEED/SMAP Ethernet chip behind them.
++//
++// Nothing here is ATA or PCMCIA. The chip is presented as the expansion-bay
++// adapter (CXD9611, the one with the Ethernet connector), because that is the
++// only model this port can feed frames through.
++
++namespace ps2::iop::dev9 {
++
++namespace {
++
++constexpr std::uint32_t kDev9Base = 0x1F801460u, kDev9End = 0x1F801480u;
++// The SPEED chip is at 0xB0000000 on the IOP, which the address mask turns
++// into 0x10000000. Its first 0x100 bytes are the chip's own registers; the
++// SMAP Ethernet part follows at +0x100 and runs for 0x8000 bytes.
++constexpr std::uint32_t kSpeedBase = 0x10000000u, kSmapBase = 0x10000100u, kSmapEnd = 0x10008100u;
++constexpr std::uint32_t kSpeedSize = 0x100;
++
++// DEV9 interface registers, two bytes each, little endian.
++std::uint8_t g_dev9[0x20];
++
++// The SPEED chip registers, then the SMAP Ethernet registers, FIFO buffers
++// and buffer descriptor rings.
++std::uint8_t g_speed[kSpeedSize];
++std::uint8_t g_smap[0x8000];
++
++constexpr std::uint32_t kSmapTxFifo = 0x1000, kSmapTxFifoSz = 0x1000;
++constexpr std::uint32_t kSmapRxFifoSz = 0x4000;
++constexpr std::uint32_t kSmapTxBd = 0x2F00, kSmapRxBd = 0x3100;
++constexpr unsigned kBdCount = 64, kBdSize = 8;
++
++std::uint32_t g_tx_wr = 0, g_rx_rd = 0;
++std::uint32_t g_tx_frames = 0, g_rx_frames = 0;
++std::uint32_t g_tx_ctrl = 0, g_rx_ctrl = 0;
++
++// Frames written into the TX FIFO, waiting for the MAC's "get new packet".
++// The driver appends a frame's bytes, then bumps TXFIFO_FRAME_INC (0xF10) to
++// say one more frame is in the FIFO, then sets EMAC3_TxMODE0's GNP bit to let
++// the MAC pick the oldest one up. The FIFO alone says nothing about where a
++// frame ends, so the length is the distance between two bumps.
++constexpr unsigned kTxQueue = 64;
++std::uint32_t g_tx_frame_at = 0;                          // where the open frame starts
++std::uint32_t g_tx_frame_off[kTxQueue] = {}, g_tx_frame_len[kTxQueue] = {};
++unsigned g_tx_head = 0, g_tx_count = 0;
++std::uint32_t g_tx_last_bd = 0xFFFFFFFFu;  // FIFO offset a descriptor just took
++// SMAP_R_BD_MODE (SMAP+0x02) bit 0 swaps the words of the buffer descriptors.
++// The game's own DEV9.IRX sets it for the loopback self test it runs before
++// handing the adapter to ENT_SMAP, which then clears it; the two write the
++// same length field in opposite byte orders. Follow the register, or the self
++// test reads a 59909-byte frame, the loopback never completes and the adapter
++// is left uninitialised on every fresh boot.
++// The mode lives in the register file itself (SMAP+0x02), so a save state
++// carries it with the rest of the adapter.
++std::uint16_t bd_get(const std::uint8_t *p) {
++    if (g_smap[0x02] & 1u) return static_cast<std::uint16_t>((p[0] << 8) | p[1]);
++    return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
++}
++void bd_put(std::uint8_t *p, std::uint16_t v) {
++    if (g_smap[0x02] & 1u) {
++        p[0] = static_cast<std::uint8_t>(v >> 8);
++        p[1] = static_cast<std::uint8_t>(v);
++        return;
++    }
++    p[0] = static_cast<std::uint8_t>(v);
++    p[1] = static_cast<std::uint8_t>(v >> 8);
++}
++std::uint16_t g_phy_hi = 0, g_phy_lo = 0x9020;
++std::uint16_t g_phy[32] = {
++    0x3100,  // BMCR: 100M, full duplex, auto negotiation
++    0x786D,  // BMSR: link up, auto negotiation complete
++    0x2000,  // PHYIDR1
++    0x5C20,  // PHYIDR2
++    0x01E1,  // ANAR
++    0xC1E1,  // ANLPAR: partner offers 100M full duplex
++};
++
++// A PHY reset does not bring the link back at once: the real chip drops link
++// and auto-negotiation for about a second and raises them again. ENT_SMAP
++// watches that edge and tells the EE-side network stack when the link comes
++// up; a PHY that is up from the first read never produces the edge, so the
++// stack waits for a link it cannot see.
++constexpr std::uint16_t kBmsrLink = 0x0004, kBmsrAutoNegComplete = 0x0020;
++constexpr std::uint64_t kPhyResetUsec = 1'000'000;
++std::uint64_t g_link_up_at = 0;
++
++void raise_intr(std::uint16_t bits);
++
++void phy_settle() {
++    if (!g_link_up_at || kernel::now() < g_link_up_at) return;
++    g_link_up_at = 0;
++    g_phy[1] |= kBmsrLink | kBmsrAutoNegComplete;
++    raise_intr(0x40);  // SMAP_INTR_EMAC3: link state changed
++}
++
++// One PHY management operation through EMAC3_STA_CTRL: the register number
++// and read/write bit in `command`, the 16-bit value in `data`.
++void phy_command(std::uint32_t command, std::uint32_t data) {
++    const unsigned reg = command & 0x1Fu;
++    const unsigned op = (command >> 12) & 3u;
++    if (reg < 32) {
++        if (op == 1) {
++            phy_settle();
++            g_phy_hi = g_phy[reg];
++        } else if (op == 2) {
++            g_phy[reg] = static_cast<std::uint16_t>(data);
++            if (reg == 0 && (g_phy[0] & 0x8000)) {
++                g_phy[0] &= 0x7FFF;
++                g_phy[1] &= static_cast<std::uint16_t>(~(kBmsrLink | kBmsrAutoNegComplete));
++                g_link_up_at = kernel::now() + kernel::usec_to_cycles(kPhyResetUsec);
++            }
++        }
++    }
++    g_phy_lo = static_cast<std::uint16_t>((command & 0x7FFFu) | 0x8000u);  // PHY_OP_COMP
++}
++
++// The SPEED chip's 93C46 EEPROM, bit-banged through SPD_R_PIO_DATA: chip select
++// on bit 7, clock on bit 6, data in on bit 5, data out on bit 4. The driver
++// reads the MAC address and a 16-bit checksum from words 0..3 and refuses to
++// start when they are all zero or the checksum does not add up.
++constexpr std::uint8_t kPioCs = 0x80, kPioClock = 0x40, kPioDin = 0x20, kPioDout = 0x10;
++// 02:00:00:00:00:01, with the 16-bit checksum the driver verifies. PS2_MAC
++// changes it, so two copies of the game on one relay are told apart by the
++// stack the way two consoles on one wire would be.
++std::uint16_t kEeprom[4] = {0x0002, 0x0000, 0x0100, 0x0102};
++
++void set_mac(const char *text) {
++    unsigned b[6] = {};
++    if (!text || std::sscanf(text, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return;
++    // The driver takes each EEPROM word's low byte first, so the words hold
++    // the address two bytes at a time in that order.
++    kEeprom[0] = static_cast<std::uint16_t>(b[0] | (b[1] << 8));
++    kEeprom[1] = static_cast<std::uint16_t>(b[2] | (b[3] << 8));
++    kEeprom[2] = static_cast<std::uint16_t>(b[4] | (b[5] << 8));
++    kEeprom[3] = static_cast<std::uint16_t>(kEeprom[0] + kEeprom[1] + kEeprom[2]);
++}
++std::uint8_t g_pio_cs = 0, g_pio_clk = 0, g_pio_out = 0;
++unsigned g_pio_bits = 0;
++std::uint32_t g_pio_cmd = 0;
++
++std::uint32_t read_le(const std::uint8_t *p, unsigned size) {
++    std::uint32_t v = 0;
++    for (unsigned i = 0; i < size; i++) v |= static_cast<std::uint32_t>(p[i]) << (i * 8);
++    return v;
++}
++
++void write_le(std::uint8_t *p, std::uint32_t v, unsigned size) {
++    for (unsigned i = 0; i < size; i++) p[i] = static_cast<std::uint8_t>(v >> (i * 8));
++}
++
++// One byte written to SPD_R_PIO_DATA. A rising chip-select starts a command; a
++// rising clock shifts in the command bits, then clocks out the EEPROM's read
++// stream: a dummy zero, then four 16-bit words, MSB first.
++void pio_write(std::uint8_t v) {
++    const std::uint8_t cs = v & kPioCs, clk = v & kPioClock;
++    g_speed[0x2E] = v;
++    if (cs && !g_pio_cs) {
++        g_pio_bits = 0;
++        g_pio_cmd = 0;
++        g_pio_out = 0;
++    }
++    g_pio_cs = cs ? 1 : 0;
++    if (cs && clk && !g_pio_clk) {
++        const unsigned n = g_pio_bits++;
++        if (n < 9) {
++            g_pio_cmd = (g_pio_cmd << 1) | ((v & kPioDin) ? 1u : 0u);
++        } else {
++            // The driver samples the dummy bit at this last command edge (it must be 0), then
++            // takes the 64 data bits from the following clocks, MSB first.
++            const unsigned i = n - 9;
++            g_pio_out = i < 64 ? static_cast<std::uint8_t>((kEeprom[i / 16] >> (15 - (i % 16))) & 1u) : 0;
++        }
++    }
++    g_pio_clk = clk ? 1 : 0;
++}
++
++// PS2_TRACE_DEV9: the frames the adapter carries, with the headers broken out
++// far enough to tell ARP, DHCP and the rest apart while the port is new.
++void trace_frame(const char *dir, const std::uint8_t *f, std::uint32_t n) {
++    static const bool on = std::getenv("PS2_TRACE_DEV9") != nullptr;
++    if (!on) return;
++    const auto mac = [](const std::uint8_t *p) {
++        static char s[3][18];
++        static unsigned turn = 0;
++        char *out = s[turn++ % 3];
++        std::snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", p[0], p[1], p[2], p[3], p[4], p[5]);
++        return out;
++    };
++    std::fprintf(stderr, "[smap %7.2fs] %s %u bytes %s -> %s", static_cast<double>(kernel::now()) / static_cast<double>(kernel::usec_to_cycles(1000)), dir, n, mac(f + 6), mac(f));
++    if (n >= 14) {
++        const std::uint16_t type = static_cast<std::uint16_t>((f[12] << 8) | f[13]);
++        std::fprintf(stderr, " type 0x%04X", type);
++        if (type == 0x0800 && n >= 34) {
++            const std::uint8_t *ip = f + 14;
++            std::fprintf(stderr, " ip %u.%u.%u.%u -> %u.%u.%u.%u proto %u", ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19],
++                         ip[9]);
++            if (ip[9] == 17 && n >= 42) {
++                const std::uint8_t *udp = ip + 20;
++                std::fprintf(stderr, " udp %u -> %u", (udp[0] << 8) | udp[1], (udp[2] << 8) | udp[3]);
++            }
++        }
++    }
++    std::fprintf(stderr, "\n");
++    if (n) {
++        std::fprintf(stderr, "[smap]  ");
++        for (std::uint32_t i = 0; i < n && i < 96; ++i) std::fprintf(stderr, "%02X", f[i]);
++        std::fprintf(stderr, "%s\n", n > 96 ? " ..." : "");
++    }
++}
++
++void raise_intr(std::uint16_t bits) {
++    g_speed[0x28] = static_cast<std::uint8_t>(g_speed[0x28] | (bits & 0xFF));
++    g_speed[0x29] = static_cast<std::uint8_t>(g_speed[0x29] | (bits >> 8));
++    g_smap[0x28] = static_cast<std::uint8_t>(g_smap[0x28] | (bits & 0xFF));
++    g_smap[0x29] = static_cast<std::uint8_t>(g_smap[0x29] | (bits >> 8));
++    // The adapter is wired to the IOP's DEV9 interrupt (IRQ 13). Setting the
++    // status bits alone leaves the driver's handler asleep, so its TX/RX and
++    // link threads never run and the EE stack waits for a network that never
++    // reports anything.
++    hw::raise_interrupt(13);
++}
++
++// A received frame goes into the RX FIFO and is offered to the driver through a
++// buffer descriptor: length and FIFO pointer. A descriptor with bit 15 set is
++// one the driver has emptied and handed back.
++//
++// The driver walks its ring in order, one descriptor per frame, and stops at the
++// first one that is not valid (that is how ps2sdk's HandleRxIntr and the retail
++// driver both work). Filling the first free descriptor anywhere in the ring
++// puts later frames where the driver never looks: after the first frame it
++// would offer index 0 again while the driver waits at index 1, and receives
++// stop for good. The adapter therefore hands them out round-robin.
++//
++// The ring index lives in a register byte nothing else uses, so a save state
++// carries it with the rest of the adapter. A state written before the ring was
++// walked in order left the driver at index 0 - it could never process a frame,
++// because the FIFO's frame count stayed zero - so zero is the right value there
++// too.
++std::uint8_t &rx_bd_index() { return g_smap[0x08]; }
++
++// The driver only looks at its ring while SMAP_R_RXFIFO_FRAME_CNT is above
++// zero. Leaving that at zero delivers frames the driver never sees: the stack
++// stayed silent to pings and to other copies' broadcast probes even though the
++// trace showed the frames arriving.
++bool rx_into_ring(const std::uint8_t *frame, std::uint32_t length) {
++    std::uint8_t *bd = g_smap + kSmapRxBd + rx_bd_index() * kBdSize;
++    if (!(bd_get(bd) & 0x8000u)) return false;  // the driver has not offered this one
++    for (std::uint32_t i = 0; i < length; i++)
++        g_smap[0x4000 + ((g_rx_rd + i) % kSmapRxFifoSz)] = frame[i];
++    bd_put(bd, 0x0000);  // not empty: the frame is here
++    bd_put(bd + 4, static_cast<std::uint16_t>(length));
++    bd_put(bd + 6, static_cast<std::uint16_t>(0x4000 + (g_rx_rd % kSmapRxFifoSz)));
++    g_rx_rd = (g_rx_rd + ((length + 3) & ~3u)) % kSmapRxFifoSz;
++    rx_bd_index() = static_cast<std::uint8_t>((rx_bd_index() + 1) % kBdCount);
++    if (g_rx_frames < 0xFF) g_rx_frames++;
++    raise_intr(0x20);  // RXEND
++    return true;
++}
++
++// The driver does not always have a free descriptor at the moment a frame
++// arrives (it walks its ring a few times a second), so frames wait in a short
++// queue. A few hundred milliseconds of LAN traffic fits; past that the oldest
++// frame goes, which is what a real chip's FIFO would do.
++constexpr unsigned kRxQueue = 16;
++std::uint8_t g_rx_queue[kRxQueue][1520];
++std::uint32_t g_rx_queue_len[kRxQueue];
++unsigned g_rx_queue_head = 0, g_rx_queue_count = 0;
++
++void rx_flush();
++
++void deliver_rx_frame(const std::uint8_t *frame, std::uint32_t length) {
++    if (length < 14 || length > 1518) return;
++    trace_frame("rx", frame, length);
++    rx_flush();
++    if (rx_into_ring(frame, length)) return;
++    const unsigned slot = (g_rx_queue_head + g_rx_queue_count) % kRxQueue;
++    if (g_rx_queue_count == kRxQueue) g_rx_queue_head = (g_rx_queue_head + 1) % kRxQueue;
++    else g_rx_queue_count++;
++    std::memcpy(g_rx_queue[slot], frame, length);
++    g_rx_queue_len[slot] = length;
++}
++
++void rx_flush() {
++    while (g_rx_queue_count) {
++        const unsigned slot = g_rx_queue_head;
++        if (!rx_into_ring(g_rx_queue[slot], g_rx_queue_len[slot])) return;
++        g_rx_queue_head = (g_rx_queue_head + 1) % kRxQueue;
++        g_rx_queue_count--;
++    }
++}
++
++// A frame from the host relay goes into the receive path exactly as one from
++// the wire would.
++void host_frame(const std::uint8_t *frame, std::uint32_t length) { deliver_rx_frame(frame, length); }
++
++// Frames can arrive at any time; a short timer keeps the socket drained and
++// the driver's receive ring fed without waiting for the guest to touch the
++// adapter. A restored save state replaces the job queue, so the timer arms
++// itself again when it has stopped firing, and the register path drains the
++// socket too: the driver reads the adapter even when the game is idle.
++std::uint64_t g_last_poll = 0;
++bool g_poll_armed = false;
++
++void service_receive() {
++    phy_settle();  // a reset's link comes up on time, not on the next read
++    const std::uint64_t now = kernel::now();
++    if (now < g_last_poll) g_last_poll = now;  // a restored state rewinds time
++    if (!g_poll_armed || now - g_last_poll > kernel::usec_to_cycles(100000)) {
++        g_poll_armed = true;
++        kernel::schedule(now + kernel::usec_to_cycles(2000), kernel::Job{kernel::kJobDev9});
++    }
++    if (now - g_last_poll < kernel::usec_to_cycles(1000)) return;
++    g_last_poll = now;
++    net::poll(host_frame);
++    rx_flush();
++}
++
++void service() {
++    g_poll_armed = false;
++    service_receive();
++}
++
++// A frame leaves the adapter: into the host backend when there is one, and
++// back into the receive path while the PHY is in the driver's loopback self
++// test. Either way the driver is told the transmit ended, or its ring stalls.
++void emit_tx_frame(std::uint8_t *frame, std::uint32_t n) {
++    const bool loopback = (g_phy[0] & 0x4000u) != 0;
++    // The driver tests the FIFO by pushing a long counter pattern through it
++    // with the MAC in its own loopback: that is longer than any Ethernet frame
++    // can be, and must not reach the relay.
++    if (n < 14 || n > 1522) {
++        raise_intr(0x10);  // TXEND, so the driver's test does not wait
++        return;
++    }
++    trace_frame("tx", frame, n);
++    if (loopback) {
++        deliver_rx_frame(frame, n);
++        raise_intr(0x10);  // TXEND
++        return;
++    }
++    net::transmit(frame, n);
++    raise_intr(0x10);  // TXEND
++}
++
++void take_tx_frame(std::uint32_t cell) {
++    std::uint8_t *bd = g_smap + kSmapTxBd + cell;
++    const std::uint32_t length = bd_get(bd + 4);
++    const std::uint32_t pointer = bd_get(bd + 6);
++    static std::uint8_t frame[2048];
++    std::uint32_t n = 0;
++    for (; n < length && n < sizeof frame; n++)
++        frame[n] = g_smap[0x1000 + (((pointer - 0x1000u) + n) % kSmapTxFifoSz)];
++    // The driver also asks the MAC for this same frame through TXMODE0's "get
++    // new packet"; remember where it started so the two paths send it once.
++    g_tx_last_bd = (pointer - 0x1000u) % kSmapTxFifoSz;
++    emit_tx_frame(frame, n);
++    if (!(bd_get(g_smap + kSmapTxBd + (((cell / kBdSize) + 1) % kBdCount) * kBdSize) & 0x8000u)) raise_intr(0x04);  // TXDNV
++}
++
++// The MAC's "get new packet" bit: take the oldest complete frame out of the
++// FIFO and let it go. Frames the driver has written but not yet counted with
++// TXFIFO_FRAME_INC are left where they are.
++void fifo_tx_frame() {
++    if (!g_tx_count) return;
++    static std::uint8_t frame[2048];
++    const std::uint32_t at = g_tx_frame_off[g_tx_head], length = g_tx_frame_len[g_tx_head];
++    g_tx_head = (g_tx_head + 1) % kTxQueue;
++    g_tx_count--;
++    if (g_tx_frames) g_tx_frames--;
++    std::uint32_t n = 0;
++    for (; n < length && n < sizeof frame; n++) frame[n] = g_smap[kSmapTxFifo + ((at + n) % kSmapTxFifoSz)];
++    if (at == g_tx_last_bd) {  // already handed over through its descriptor
++        g_tx_last_bd = 0xFFFFFFFFu;
++        raise_intr(0x10);
++        return;
++    }
++    emit_tx_frame(frame, n);
++}
++
++std::uint32_t read_smap(std::uint32_t off, unsigned size) {
++    service_receive();
++    if (off >= kSmapTxBd && off < kSmapTxBd + kBdCount * kBdSize) return read_le(g_smap + off, size);
++    if (off >= kSmapRxBd && off < kSmapRxBd + kBdCount * kBdSize) return read_le(g_smap + off, size);
++
++    switch (off) {
++        case 0x00: return 0x0001;  // SPD_R_REV
++        case 0x02: return read_le(g_smap + 0x02, size);  // SMAP_R_BD_MODE
++        case 0x04: return 0x0001;  // SPD_R_REV_3: the SMAP interface is present
++        case 0x0E: return 0;
++        case 0x20: return 0x0001;
++        case 0x24: return read_le(g_smap + 0x24, size);
++        case 0x28: return read_le(g_smap + 0x28, size);
++        case 0x2A: return read_le(g_smap + 0x2A, size);
++        case 0xF00: return g_tx_ctrl;
++        case 0xF04: return g_tx_wr;
++        case 0xF08: return kSmapTxFifoSz;
++        case 0xF0C: return g_tx_frames;
++        case 0xF30: return g_rx_ctrl;
++        case 0xF34: return g_rx_rd;
++        case 0xF38: return kSmapRxFifoSz;
++        case 0xF3C: return g_rx_frames;
++        case 0x1F00:  // EMAC3_MODE0
++            return read_le(g_smap + 0x1F00, size);
++        case 0x1F5C:  // EMAC3_STA_CTRL, high half: PHY data
++            if (size == 2) return g_phy_hi;
++            if (size == 4) return static_cast<std::uint32_t>(g_phy_hi) | (static_cast<std::uint32_t>(g_phy_lo) << 16);
++            return read_le(g_smap + off, size);
++        case 0x1F5E:  // EMAC3_STA_CTRL, low half: command and status
++            return g_phy_lo;
++        default: return read_le(g_smap + off, size);
++    }
++}
++
++void write_smap(std::uint32_t off, std::uint32_t v, unsigned size) {
++    service_receive();
++    switch (off) {
++        case 0x02: write_le(g_smap + 0x02, v & 1u, size); return;  // SMAP_R_BD_MODE
++        case 0x24: write_le(g_smap + 0x24, v, size); return;
++        case 0x28:
++            for (unsigned i = 0; i < size; i++) {
++                g_smap[0x28 + i] &= static_cast<std::uint8_t>(~(v >> (i * 8)));
++                g_speed[0x28 + i] &= static_cast<std::uint8_t>(~(v >> (i * 8)));
++            }
++            return;
++        case 0x2A: write_le(g_smap + 0x2A, v, size); return;
++        case 0x64: write_le(g_smap + 0x64, v, size); return;
++        case 0x70: case 0x72: case 0x74: write_le(g_smap + off, v, size); return;
++        case 0xF00: g_tx_ctrl = v & 2u; return;  // reset clears itself
++        case 0xF10: {
++            // One more frame is in the FIFO. The length is what the driver
++            // appended since the previous bump.
++            const std::uint32_t length = (g_tx_wr + kSmapTxFifoSz - g_tx_frame_at) % kSmapTxFifoSz;
++            if (length && g_tx_count < kTxQueue) {
++                const unsigned slot = (g_tx_head + g_tx_count) % kTxQueue;
++                g_tx_frame_off[slot] = g_tx_frame_at;
++                g_tx_frame_len[slot] = length;
++                g_tx_count++;
++                g_tx_frames++;
++            }
++            g_tx_frame_at = g_tx_wr;
++            return;
++        }
++        case 0xF30:
++            g_rx_ctrl = v & 2u;  // the reset and DMA bits clear themselves
++            if (v & 1u) {
++                g_rx_frames = 0;
++                g_rx_rd = 0;
++                rx_bd_index() = 0;  // the driver re-offers its ring from the start
++            }
++            return;
++        case 0xF34: g_rx_rd = v; return;
++        case 0xF40: if (g_rx_frames) g_rx_frames--; return;
++        case 0x1F08:
++            // EMAC3_TxMODE0: "get new packet" tells the MAC to take the oldest
++            // frame from the FIFO. The driver sets the bit in the register
++            // half it lands in (0x8000 either way, EMAC3 halves are swapped).
++            write_le(g_smap + off, v, size);
++            if (v & 0x8000u) fifo_tx_frame();
++            return;
++        case 0x1F00:
++            // EMAC3_MODE0 is written 32 bits wide with the halves swapped, so
++            // SMAP_E3_SOFT_RESET (bit 29 of the logical value) lands in bit 13
++            // of the low half. Either width, clear it: the reset finishes at once.
++            v &= ~0x2000u;
++            write_le(g_smap + 0x1F00, v, size);
++            return;
++        case 0x1F5C:
++            // The driver reaches EMAC3_STA_CTRL as one 32-bit register (PHY
++            // data in the low half, the command in the high half). A 32-bit
++            // write of 0x10210000 is therefore "read PHY register 1", not
++            // "data 0": taking it as data answers every PHY read with 0, and
++            // the link looks down for good.
++            if (size == 4) {
++                const std::uint32_t command = v >> 16;
++                const std::uint32_t data = v & 0xFFFF;
++                phy_command(command, data);
++            } else {
++                g_phy_hi = static_cast<std::uint16_t>(v);
++            }
++            return;
++        case 0x1F5E:
++            phy_command(v, g_phy_hi);
++            return;
++        case kSmapTxFifo: {
++            for (unsigned i = 0; i < size; i++) g_smap[kSmapTxFifo + ((g_tx_wr + i) % kSmapTxFifoSz)] = static_cast<std::uint8_t>(v >> (i * 8));
++            g_tx_wr = (g_tx_wr + size) % kSmapTxFifoSz;
++            return;
++        }
++        default:
++            if (off >= kSmapTxBd && off < kSmapTxBd + kBdCount * kBdSize) {
++                write_le(g_smap + off, v, size);
++                const std::uint32_t cell = (off - kSmapTxBd) & ~7u;
++                if (size == 2 && off == kSmapTxBd + cell) {
++                    std::uint8_t *bd = g_smap + kSmapTxBd + cell;
++                    if (bd_get(bd) & 0x8000u) {  // ready: the adapter takes the frame
++                        bd_put(bd, static_cast<std::uint16_t>(bd_get(bd) & 0x7FFFu));
++                        take_tx_frame(cell);
++                    }
++                }
++                return;
++            }
++            if (off >= kSmapRxBd && off < kSmapRxBd + kBdCount * kBdSize) {
++                write_le(g_smap + off, v, size);
++                rx_flush();  // a descriptor came back: frames may be waiting for it
++                return;
++            }
++            write_le(g_smap + off, v, size);
++            return;
++    }
++}
++
++}  // namespace
++
++bool handles(std::uint32_t a) { return (a >= kDev9Base && a < kDev9End) || (a >= kSpeedBase && a < kSmapEnd); }
++
++std::uint32_t read(std::uint32_t a, unsigned size) {
++    if (a >= kDev9Base) {
++        const std::uint32_t off = a - kDev9Base;
++        if (off == 0x0E) return 0x0030;  // DEV9_R_REV: CXD9611, the expansion bay adapter
++        if (off == 0x02) return 0x0000;  // card detect: expansion bay, not PCMCIA
++        return read_le(g_dev9 + off, size);
++    }
++    if (a < kSmapBase) {
++        const std::uint32_t off = a - kSpeedBase;
++        if (off == 0x02) return 0x0011;  // SPD_R_REV_1: revision 17, the newer buffer descriptors
++        if (off == 0x04) return 0x0001;  // SPD_R_REV_3: the SMAP interface is present
++        if (off == 0x20) return 0x0001;
++        if (off == 0x2E) return (read_le(g_speed + off, size) & ~kPioDout) | (g_pio_out ? kPioDout : 0);  // PIO_DATA: EEPROM data out
++        return read_le(g_speed + off, size);
++    }
++    return read_smap(a - kSmapBase, size);
++}
++
++void write(std::uint32_t a, std::uint32_t v, unsigned size) {
++    if (a >= kDev9Base) {
++        write_le(g_dev9 + (a - kDev9Base), v, size);
++        return;
++    }
++    if (a < kSmapBase) {
++        const std::uint32_t off = a - kSpeedBase;
++        if (off == 0x2E && size == 1) { pio_write(static_cast<std::uint8_t>(v)); return; }
++        if (off == 0x28) {
++            for (unsigned i = 0; i < size; i++) {
++                g_speed[0x28 + i] &= static_cast<std::uint8_t>(~(v >> (i * 8)));
++                g_smap[0x28 + i] &= static_cast<std::uint8_t>(~(v >> (i * 8)));
++            }
++            return;
++        }
++        write_le(g_speed + off, v, size);
++        return;
++    }
++    write_smap(a - kSmapBase, v, size);
++}
++
++void reset() {
++    g_tx_frame_at = 0;
++    g_tx_head = g_tx_count = 0;
++    set_mac(std::getenv("PS2_MAC"));
++    kernel::register_job(kernel::kJobDev9, [](const kernel::Job &) { service(); });
++    kernel::schedule(kernel::now() + kernel::usec_to_cycles(2000), kernel::Job{kernel::kJobDev9});
++}
++
++void state(ps2::state::Stream &s) {
++    s.tag("dev9");
++    s.bytes(g_dev9, sizeof g_dev9);
++    s.bytes(g_speed, sizeof g_speed);
++    s.bytes(g_smap, sizeof g_smap);
++    s.pod(g_tx_wr);
++    s.pod(g_rx_rd);
++    s.pod(g_tx_frames);
++    s.pod(g_rx_frames);
++    s.pod(g_tx_ctrl);
++    s.pod(g_rx_ctrl);
++    s.pod(g_phy_hi);
++    s.pod(g_phy_lo);
++    s.bytes(g_phy, sizeof g_phy);
++    s.pod(g_pio_cs);
++    s.pod(g_pio_clk);
++    s.pod(g_pio_out);
++    s.pod(g_pio_bits);
++    s.pod(g_pio_cmd);
++}
++
++}  // namespace ps2::iop::dev9
+diff --git a/runtime/src/iop/dev9.hpp b/runtime/src/iop/dev9.hpp
+new file mode 100644
+index 0000000..ef8b447
+--- /dev/null
++++ b/runtime/src/iop/dev9.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <cstdint>
++
++namespace ps2::state {
++class Stream;
++}
++
++// The DEV9 expansion interface and the SPEED/SMAP Ethernet chip on it.
++//
++// The IOP sees the DEV9 registers at 0x1F801460 and the chip's own window at
++// 0xB0000000, which the IOP address mask turns into 0x10000000. Only what the
++// network adapter needs is modelled here: no ATA, no PCMCIA card.
++namespace ps2::iop::dev9 {
++
++bool handles(std::uint32_t a);
++std::uint32_t read(std::uint32_t a, unsigned size);
++void write(std::uint32_t a, std::uint32_t v, unsigned size);
++
++// Start the receive timer and forget any half-collected frame.
++void reset();
++
++void state(ps2::state::Stream &s);
++
++}
+diff --git a/runtime/src/iop/hw.cpp b/runtime/src/iop/hw.cpp
+index 73a59ee..668bc31 100644
+--- a/runtime/src/iop/hw.cpp
++++ b/runtime/src/iop/hw.cpp
+@@ -3,6 +3,7 @@
+ #include "iop.hpp"
+ #include "kernel.hpp"
+ #include "sio2.hpp"
++#include "dev9.hpp"
+ #include "spu2.hpp"
+ 
+ #include "ps2/state.hpp"
+@@ -161,6 +162,7 @@ void reset() {
+     }
+     spu2::reset();
+     sio2::reset();
++    dev9::reset();
+     std::memset(g_ohci, 0, sizeof g_ohci);
+ }
+ 
+@@ -296,7 +298,19 @@ void ilink_write(std::uint32_t a, std::uint32_t v) {
+     g_regs[a] = v;
+ }
+ 
+-std::uint32_t read(std::uint32_t a, unsigned size) {
++// PS2_TRACE_DEV9=1: every access the IOP makes to the DEV9 interface, the
++// SSBUS, the DEV9 DMA channel and the SPEED/SMAP window, with the program
++// counter. Porting work for the network adapter.
++void trace_dev9(const char *what, std::uint32_t a, std::uint32_t v, unsigned size) {
++    static const bool on = std::getenv("PS2_TRACE_DEV9") != nullptr;
++    if (!on) return;
++    if (!((a >= 0x1F801400u && a < 0x1F801600u) || (a >= 0x10000000u && a < 0x10010000u))) return;
++    std::fprintf(stderr, "[dev9] %.5f s %s%u 0x%08X = 0x%X pc 0x%08X ra 0x%08X\n", static_cast<double>(kernel::now()) / 36864000.0, what, size * 8, a, v, g_cpu.pc,
++                 g_cpu.r[31]);
++}
++
++std::uint32_t read_raw(std::uint32_t a, unsigned size) {
++    if (dev9::handles(a)) return dev9::read(a, size);
+     if (a >= 0x1F900000u && a < 0x1F900800u) return spu2::read(a, size);
+     if (a >= 0x1F801600u && a < 0x1F801660u) return ohci_read(a);
+     if (a >= 0x1F808200u && a < 0x1F808280u) return sio2::read(a);
+@@ -337,7 +351,14 @@ std::uint32_t read(std::uint32_t a, unsigned size) {
+     return v;
+ }
+ 
+-void write(std::uint32_t a, std::uint32_t v, unsigned size) {
++std::uint32_t read(std::uint32_t a, unsigned size) {
++    const std::uint32_t v = read_raw(a, size);
++    trace_dev9("read", a, v, size);
++    return v;
++}
++
++void write_raw(std::uint32_t a, std::uint32_t v, unsigned size) {
++    if (dev9::handles(a)) { dev9::write(a, v, size); return; }
+     if (a >= 0x1F900000u && a < 0x1F900800u) { spu2::write(a, v, size); return; }
+     if (a >= 0x1F801600u && a < 0x1F801660u) { ohci_write(a, v); return; }
+     if (a >= 0x1F808200u && a < 0x1F808280u) { sio2::write(a, v); return; }
+@@ -382,6 +403,11 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
+     g_regs[a] = v;
+ }
+ 
++void write(std::uint32_t a, std::uint32_t v, unsigned size) {
++    trace_dev9("write", a, v, size);
++    write_raw(a, v, size);
++}
++
+ std::uint16_t *spu2_ram() { return spu2::ram(); }
+ 
+ }
+@@ -401,6 +427,7 @@ void state(ps2::state::Stream &s) {
+     s.pod(g_dma);
+     s.pod(g_ohci);
+     s.pod(g_scratchpad);
++    dev9::state(s);
+ }
+ 
+ }
+diff --git a/runtime/src/iop/io.cpp b/runtime/src/iop/io.cpp
+index 7576af9..e0e50a4 100644
+--- a/runtime/src/iop/io.cpp
++++ b/runtime/src/iop/io.cpp
+@@ -8,7 +8,15 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <cstdio>
++#include <cstring>
+ #include <map>
++#include <string>
++#include <vector>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ namespace ps2::iop::io {
+ 
+@@ -24,10 +32,29 @@ struct File {
+     std::uint64_t position = 0;
+     std::vector<std::uint8_t> memory;
+     bool in_memory = false;
++    // A file opened through a driver the game added with AddDrv (the memory
++    // card, a game's own file system): `file_obj` is the iop_file_t the driver
++    // owns in IOP memory, `ops` its operations table.
++    bool driver = false;
++    std::uint32_t file_obj = 0, ops = 0;
++    // A file or folder of the network configuration the host keeps for the
++    // game (PS2_NETCNF_DIR): `host` is its path there.
++    bool netcnf = false;
++    bool folder = false;
++    std::string host;
+ };
+ 
+ std::map<int, File> g_files;
+ 
++// A folder of the network configuration, opened with dopen: its entries in the
++// order readdir gave them, and how far dread has got.
++struct Dir {
++    std::vector<std::string> names;
++    std::vector<bool> folders;
++    std::size_t at = 0;
++};
++std::map<int, Dir> g_dirs;
++
+ // The drivers that games' modules add with AddDrv (ioman 1.4, the iomanX layout: an iop_device_t with the name at +0 and the ops table
+ // at +16, whose first two entries are init and deinit; 16 places, ps2sdk iomanX.c, AFL-2.0). Only AddDrv and DelDrv use it so far:
+ // file calls on such a device are not passed to the driver yet (open says so). Not in save states, whose layout stays: after a state is
+@@ -50,6 +77,43 @@ std::string device_of(const std::string &path) {
+     return lower_device(colon == std::string::npos ? "" : path.substr(0, colon));
+ }
+ 
++// The network configuration file (mc0:/BWNETCNF/...) is the one memory card
++// path a port has to provide: a console wrote it in the browser's network
++// settings, which a recompiled game does not run, and without it the game
++// stops at "no network configuration file". PS2_NETCNF_DIR names a host
++// folder that stands in for mc0:/BWNETCNF, so the file can be edited on the PC
++// and settings survive a new memory card.
++std::string lower(std::string text) {
++    for (char &ch : text) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
++    return text;
++}
++
++const std::string &netcnf_dir() {
++    static const std::string dir = [] {
++        const char *value = std::getenv("PS2_NETCNF_DIR");
++        return std::string(value ? value : "");
++    }();
++    return dir;
++}
++
++// "mc0:/BWNETCNF/anything" and "mc0:/BWNETCNF" when PS2_NETCNF_DIR is set:
++// `host` is the matching path under that folder.
++bool netcnf_path(const std::string &path, std::string &host) {
++    if (netcnf_dir().empty()) return false;
++    const auto colon = path.find(':');
++    if (colon == std::string::npos || lower(path.substr(0, colon + 1)).rfind("mc", 0) != 0) return false;
++    std::string rest = path.substr(colon + 1);
++    for (char &ch : rest) ch = ch == '\\' ? '/' : ch;
++    if (lower(rest).rfind("/bwnetcnf", 0) != 0) return false;
++    if (rest.find("..") != std::string::npos) return false;
++    // PS2_NETCNF_DIR stands for mc0:/BWNETCNF itself, so the folder is dropped:
++    // mc0:/BWNETCNF/BWNETCNF is <dir>/BWNETCNF.
++    std::string inside = rest.substr(std::strlen("/BWNETCNF"));
++    if (inside.empty()) inside = "/";
++    host = netcnf_dir() + inside;
++    return true;
++}
++
+ // The region letter of rom0:ROMVER ("0220EC20060210": version 2.20, region E, retail, built 2006-02-10) follows the disc: the game
+ // ID in front of the boot file in SYSTEM.CNF's BOOT2 line says where a disc was sold (SCUS, SLUS, PBPX: America; SLES, SCES, PCPX:
+ // Europe; SLPS, SCPS, SLPM, PAPX: Japan; SLKA, SCKA: Korea (K); SLAJ, SCAJ: Asia (H)). A game reads it to pick its language or video mode.
+@@ -78,15 +142,66 @@ char disc_region() {
+ 
+ int allocate() {
+     for (int fd = 3; fd < 64; ++fd)
+-        if (!g_files.count(fd)) return fd;
++        if (!g_files.count(fd) && !g_dirs.count(fd)) return fd;
+     return kTooMany;
+ }
+ 
++Device *find_device(const std::string &device) {
++    for (Device &d : g_devices)
++        if (lower_device(d.name) == device) return &d;
++    return nullptr;
++}
++
++}
++
++std::uint64_t host_size(const std::string &host, bool &folder) {
++    struct stat st {};
++    if (::stat(host.c_str(), &st) != 0) return 0;
++    folder = S_ISDIR(st.st_mode);
++    return folder ? 0 : static_cast<std::uint64_t>(st.st_size);
++}
++
++bool netcnf(const std::string &path) {
++    std::string host;
++    return netcnf_path(path, host);
+ }
+ 
+ int open(const std::string &path, std::uint32_t flags) {
+     const std::string device = device_of(path);
+     File f;
++    std::string host;
++    if (netcnf_path(path, host)) {
++        bool folder = false;
++        const std::uint64_t size = host_size(host, folder);
++        const bool exists = ::access(host.c_str(), F_OK) == 0;
++        if (!exists && !(flags & 0x200)) return kNoEntry;
++        if (!folder) {
++            int how = (flags & 3) == 2 ? O_WRONLY : (flags & 3) == 3 ? O_RDWR : O_RDONLY;
++            if (flags & 0x200) how |= O_CREAT;
++            if (flags & 0x400) how |= O_TRUNC;
++            const int fd = ::open(host.c_str(), how, 0666);
++            if (fd < 0) return kNoEntry;
++            ::close(fd);
++        }
++        static bool said = false;
++        if (!said) {
++            said = true;
++            std::fprintf(stderr, "[io] network configuration comes from %s\n", netcnf_dir().c_str());
++        }
++        static std::map<std::string, int> seen;
++        if (seen.count(host) == 0) {
++            seen[host] = 1;
++            std::fprintf(stderr, "[io] netcnf %s -> %s\n", path.c_str(), host.c_str());
++        }
++        f.netcnf = true;
++        f.folder = folder;
++        f.host = std::move(host);
++        f.size = static_cast<std::uint32_t>(size);
++        const int fd = allocate();
++        if (fd < 0) return fd;
++        g_files[fd] = std::move(f);
++        return fd;
++    }
+     if (device == "cdrom") {
+         const auto entry = disc::find(path);
+         if (!entry || entry->directory) return kNoEntry;
+@@ -124,6 +239,16 @@ int read(int fd, std::uint8_t *out, std::uint32_t size) {
+     auto it = g_files.find(fd);
+     if (it == g_files.end()) return kBadFd;
+     File &f = it->second;
++    if (f.netcnf) {
++        if (f.folder) return kBadFd;
++        const int handle = ::open(f.host.c_str(), O_RDONLY);
++        if (handle < 0) return kNoEntry;
++        const ssize_t n = ::pread(handle, out, size, static_cast<off_t>(f.position));
++        ::close(handle);
++        if (n < 0) return kNoEntry;
++        f.position += static_cast<std::uint64_t>(n);
++        return static_cast<int>(n);
++    }
+     if (f.position >= f.size) return 0;
+     const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::uint64_t>(size, f.size - f.position));
+     if (f.in_memory) {
+@@ -140,15 +265,31 @@ int read(int fd, std::uint8_t *out, std::uint32_t size) {
+     return static_cast<int>(n);
+ }
+ 
+-int write(int fd, const std::uint8_t *, std::uint32_t size) {
++int write(int fd, const std::uint8_t *data, std::uint32_t size) {
+     if (fd == 1 || fd == 2) return static_cast<int>(size);
+-    return g_files.count(fd) ? static_cast<int>(size) : kBadFd;
++    auto it = g_files.find(fd);
++    if (it == g_files.end()) return kBadFd;
++    File &f = it->second;
++    if (!f.netcnf) return static_cast<int>(size);
++    if (f.folder || !data) return kBadFd;
++    const int handle = ::open(f.host.c_str(), O_WRONLY);
++    if (handle < 0) return kNoEntry;
++    const ssize_t n = ::pwrite(handle, data, size, static_cast<off_t>(f.position));
++    ::close(handle);
++    if (n < 0) return kNoEntry;
++    f.position += static_cast<std::uint64_t>(n);
++    if (f.position > f.size) f.size = static_cast<std::uint32_t>(f.position);
++    return static_cast<int>(n);
+ }
+ 
+ std::int64_t seek(int fd, std::int64_t offset, int whence) {
+     auto it = g_files.find(fd);
+     if (it == g_files.end()) return kBadFd;
+     File &f = it->second;
++    if (f.netcnf) {
++        bool folder = false;
++        f.size = static_cast<std::uint32_t>(host_size(f.host, folder));
++    }
+     std::int64_t base = whence == 1 ? static_cast<std::int64_t>(f.position) : whence == 2 ? f.size : 0;
+     const std::int64_t target = std::clamp<std::int64_t>(base + offset, 0, f.size);
+     f.position = static_cast<std::uint64_t>(target);
+@@ -156,6 +297,15 @@ std::int64_t seek(int fd, std::int64_t offset, int whence) {
+ }
+ 
+ bool stat(const std::string &path, std::uint32_t &mode, std::uint32_t &size) {
++    std::string host;
++    if (netcnf_path(path, host)) {
++        bool folder = false;
++        const std::uint64_t bytes = host_size(host, folder);
++        if (::access(host.c_str(), F_OK) != 0) return false;
++        mode = folder ? 0x0027u : 0x0017u;
++        size = static_cast<std::uint32_t>(bytes);
++        return true;
++    }
+     if (device_of(path) != "cdrom") return false;
+     const auto entry = disc::find(path);
+     if (!entry) return false;
+@@ -164,8 +314,54 @@ bool stat(const std::string &path, std::uint32_t &mode, std::uint32_t &size) {
+     return true;
+ }
+ 
++int dopen(const std::string &path) {
++    std::string host;
++    if (!netcnf_path(path, host)) return kNoEntry;
++    DIR *dir = ::opendir(host.c_str());
++    if (!dir) return kNoEntry;
++    Dir listing;
++    for (const char *name : {".", ".."}) {
++        listing.names.emplace_back(name);
++        listing.folders.push_back(true);
++    }
++    while (const dirent *entry = ::readdir(dir)) {
++        const std::string name = entry->d_name;
++        if (name == "." || name == "..") continue;
++        std::string child = host + "/" + name;
++        bool folder = false;
++        host_size(child, folder);
++        listing.names.push_back(name);
++        listing.folders.push_back(folder);
++    }
++    ::closedir(dir);
++    const int fd = allocate();
++    if (fd < 0) return fd;
++    g_dirs[fd] = std::move(listing);
++    return fd;
++}
++
++int dclose(int fd) { return g_dirs.erase(fd) ? 0 : kBadFd; }
++
++bool dread(int fd, std::string &name, bool &folder, std::uint32_t &size) {
++    auto it = g_dirs.find(fd);
++    if (it == g_dirs.end() || it->second.at >= it->second.names.size()) return false;
++    Dir &dir = it->second;
++    name = dir.names[dir.at];
++    folder = dir.folders[dir.at];
++    ++dir.at;
++    size = 0;
++    return true;
++}
++
++int remove(const std::string &path) {
++    std::string host;
++    if (!netcnf_path(path, host)) return kNoEntry;
++    return ::unlink(host.c_str()) == 0 ? 0 : kNoEntry;
++}
++
+ void reset() {
+     g_files.clear();
++    g_dirs.clear();
+     g_devices.clear();
+ }
+ 
+@@ -217,15 +413,82 @@ std::uint32_t g_added_boot = 0, g_deleted_boot = 0;    // where this boot made t
+ 
+ }
+ 
++// A file call that has to reach a driver the game added: the HLE entry starts
++// the driver's function, and the stub below finishes the ioman call with its
++// result. The iop_file_t lives in IOP memory so the driver can keep its private
++// data there between calls.
++struct DriverCall {
++    int kind = 0;  // 0 open, 1 close, 2 read, 3 write, 4 lseek
++    std::uint32_t file_obj = 0, ops = 0;
++};
++std::vector<DriverCall> g_driver_calls;
++
++std::uint32_t g_driver_back = 0, g_driver_boot = 0;
++
++void call_driver_op(Cpu &c, std::uint32_t function, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2) {
++    c.r[29] -= 32;
++    write32(c.r[29] + 16, c.r[31]);
++    write32(c.r[29] + 20, 0);
++    c.r[4] = a0;
++    c.r[5] = a1;
++    c.r[6] = a2;
++    c.r[31] = g_driver_back;
++    c.pc = function;
++    c.npc = function + 4;
++}
++
+ void install_io() {
+     io::reset();
+     register_hle_library("ioman", 0x0104);
+-    def("ioman", 4, "open", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::open(ram_string(arg(c, 0)), arg(c, 1))); });
+-    def("ioman", 5, "close", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::close(static_cast<int>(arg(c, 0)))); });
++    def("ioman", 4, "open", [](Cpu &c) {
++        const std::string path = ram_string(arg(c, 0));
++        const std::string device = io::device_of(path);
++        if (device != "cdrom" && device != "rom" && !io::netcnf(path)) {
++            if (io::Device *d = io::find_device(device)) {
++                const std::uint32_t ops = read32(d->address + 16);
++                const std::uint32_t open_fn = ops ? read32(ops + 12) : 0;
++                if (open_fn) {
++                    std::fprintf(stderr, "[io] open %s through the %s driver\n", path.c_str(), d->name.c_str());
++                    const std::uint32_t file_obj = kernel::alloc(16);
++                    if (!file_obj) { c.r[2] = static_cast<std::uint32_t>(-12); return; }
++                    write32(file_obj, arg(c, 1));  // mode
++                    write32(file_obj + 4, 0);       // unit
++                    write32(file_obj + 8, d->address);
++                    write32(file_obj + 12, 0);      // privdata
++                    g_driver_calls.push_back(DriverCall{0, file_obj, ops});
++                    call_driver_op(c, open_fn, file_obj, arg(c, 0), arg(c, 1));
++                    return;
++                }
++            }
++        }
++        c.r[2] = static_cast<std::uint32_t>(io::open(path, arg(c, 1)));
++    });
++    def("ioman", 5, "close", [](Cpu &c) {
++        const int fd = static_cast<int>(arg(c, 0));
++        auto it = io::g_files.find(fd);
++        if (it != io::g_files.end() && it->second.driver) {
++            const std::uint32_t close_fn = read32(it->second.ops + 16);
++            g_driver_calls.push_back(DriverCall{1, it->second.file_obj, it->second.ops});
++            if (close_fn) { call_driver_op(c, close_fn, it->second.file_obj, 0, 0); return; }
++            kernel::free(it->second.file_obj);
++            io::g_files.erase(it);
++            c.r[2] = 0;
++            return;
++        }
++        c.r[2] = static_cast<std::uint32_t>(io::close(fd));
++    });
+     def("ioman", 6, "read", [](Cpu &c) {
+         // More than the IOP's whole memory cannot land anywhere: cut, so a bad size does not ask the host for up to 4 GiB.
+         std::uint32_t size = arg(c, 2);
+         if (size > kRamSize) { bad_span("ioman read", arg(c, 1), size, "cut to 2 MiB"); size = kRamSize; }
++        auto it = io::g_files.find(static_cast<int>(arg(c, 0)));
++        if (it != io::g_files.end() && it->second.driver) {
++            const std::uint32_t read_fn = read32(it->second.ops + 20);
++            g_driver_calls.push_back(DriverCall{2, it->second.file_obj, it->second.ops});
++            if (read_fn) { call_driver_op(c, read_fn, it->second.file_obj, arg(c, 1), size); return; }
++            c.r[2] = static_cast<std::uint32_t>(-5);
++            return;
++        }
+         std::vector<std::uint8_t> buffer(size);
+         const int n = io::read(static_cast<int>(arg(c, 0)), buffer.data(), size);
+         for (int i = 0; i < n; ++i) write8(arg(c, 1) + static_cast<std::uint32_t>(i), buffer[static_cast<std::size_t>(i)]);
+@@ -233,9 +496,32 @@ void install_io() {
+     });
+     def("ioman", 7, "write", [](Cpu &c) {
+         if (arg(c, 0) == 1 || arg(c, 0) == 2) std::fprintf(stderr, "[iop-tty] %s", ram_string(arg(c, 1), arg(c, 2)).c_str());
+-        c.r[2] = static_cast<std::uint32_t>(io::write(static_cast<int>(arg(c, 0)), nullptr, arg(c, 2)));
++        auto it = io::g_files.find(static_cast<int>(arg(c, 0)));
++        if (it != io::g_files.end() && it->second.driver) {
++            const std::uint32_t write_fn = read32(it->second.ops + 24);
++            g_driver_calls.push_back(DriverCall{3, it->second.file_obj, it->second.ops});
++            if (write_fn) { call_driver_op(c, write_fn, it->second.file_obj, arg(c, 1), arg(c, 2)); return; }
++            c.r[2] = static_cast<std::uint32_t>(-5);
++            return;
++        }
++        const std::uint32_t size = arg(c, 2);
++        if (it != io::g_files.end() && it->second.netcnf) {
++            std::vector<std::uint8_t> data(size);
++            for (std::uint32_t i = 0; i < size; ++i) data[i] = read8(arg(c, 1) + i);
++            c.r[2] = static_cast<std::uint32_t>(io::write(static_cast<int>(arg(c, 0)), data.data(), size));
++            return;
++        }
++        c.r[2] = static_cast<std::uint32_t>(io::write(static_cast<int>(arg(c, 0)), nullptr, size));
+     });
+     def("ioman", 8, "lseek", [](Cpu &c) {
++        auto it = io::g_files.find(static_cast<int>(arg(c, 0)));
++        if (it != io::g_files.end() && it->second.driver) {
++            const std::uint32_t seek_fn = read32(it->second.ops + 28);
++            g_driver_calls.push_back(DriverCall{4, it->second.file_obj, it->second.ops});
++            if (seek_fn) { call_driver_op(c, seek_fn, it->second.file_obj, arg(c, 1), arg(c, 2)); return; }
++            c.r[2] = static_cast<std::uint32_t>(-5);
++            return;
++        }
+         c.r[2] = static_cast<std::uint32_t>(io::seek(static_cast<int>(arg(c, 0)), static_cast<std::int32_t>(arg(c, 1)), static_cast<int>(arg(c, 2))));
+     });
+     def("ioman", 16, "getstat", [](Cpu &c) {
+@@ -269,6 +555,27 @@ void install_io() {
+         io::g_devices.erase(it);
+         c.r[2] = 0;
+     });
++    // The network configuration folder can be listed, removed from and opened:
++    // the game's network menu counts the configurations with dopen/dread.
++    def("ioman", 13, "dopen", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::dopen(ram_string(arg(c, 0)))); });
++    def("ioman", 14, "dclose", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::dclose(static_cast<int>(arg(c, 0)))); });
++    def("ioman", 10, "remove", [](Cpu &c) { c.r[2] = static_cast<std::uint32_t>(io::remove(ram_string(arg(c, 0)))); });
++    def("ioman", 15, "dread", [](Cpu &c) {
++        std::string name;
++        bool folder = false;
++        std::uint32_t size = 0;
++        if (!io::dread(static_cast<int>(arg(c, 0)), name, folder, size)) {
++            c.r[2] = static_cast<std::uint32_t>(0);
++            return;
++        }
++        const std::uint32_t p = arg(c, 1);
++        fill_ram("ioman dread", p, 0, 324);
++        write32(p, folder ? 0x0027u : 0x0017u);
++        write32(p + 8, size);
++        const std::uint32_t room = name.size() < 255 ? static_cast<std::uint32_t>(name.size()) : 255u;
++        for (std::uint32_t i = 0; i < room; ++i) write8(p + 64 + i, static_cast<std::uint8_t>(name[i]));
++        c.r[2] = static_cast<std::uint32_t>(1);
++    });
+     // The rest is not done: each answers -1 and says so the first time a game calls it, by default, so a tester's normal log shows a
+     // driver or a game that needs it. Names from ps2sdk's ioman 1.4 export table (iomanX exports.tab).
+     struct Missing {
+@@ -276,8 +583,8 @@ void install_io() {
+         const char *name;
+         bool path; // the first argument is a path or a name (else a file or directory descriptor)
+     };
+-    static const Missing kMissing[] = {{9, "ioctl", false},  {10, "remove", true}, {11, "mkdir", true}, {12, "rmdir", true},
+-                                       {13, "dopen", true},  {14, "dclose", false}, {15, "dread", false}, {17, "chstat", true},
++    static const Missing kMissing[] = {{9, "ioctl", false},  {11, "mkdir", true}, {12, "rmdir", true},
++                                       {17, "chstat", true},
+                                        {25, "rename", true}, {27, "sync", true},   {31, "devctl", true}};
+     for (const Missing &m : kMissing)
+         def("ioman", m.index, m.name, [&m](Cpu &c) {
+@@ -314,6 +621,38 @@ void install_io_stubs() {
+         else std::erase_if(io::g_devices, [&](const io::Device &d) { return d.address == device; });
+         c.r[2] = result < 0 ? static_cast<std::uint32_t>(-1) : 0;
+     });
++    g_driver_back = hle_stub([](Cpu &c) {
++        std::uint32_t unused = 0;
++        back_from_driver(c, unused);
++        const auto result = static_cast<std::int32_t>(c.r[2]);
++        if (g_driver_calls.empty()) { c.r[2] = static_cast<std::uint32_t>(result); return; }
++        const DriverCall call = g_driver_calls.back();
++        g_driver_calls.pop_back();
++        if (call.kind == 0) {  // open
++            if (result >= 0) {
++                const int fd = io::allocate();
++                if (fd < 0) {
++                    c.r[2] = static_cast<std::uint32_t>(fd);
++                    return;
++                }
++                io::File file;
++                file.driver = true;
++                file.file_obj = call.file_obj;
++                file.ops = call.ops;
++                io::g_files[fd] = std::move(file);
++                c.r[2] = static_cast<std::uint32_t>(fd);
++        } else {
++            kernel::free(call.file_obj);
++            c.r[2] = static_cast<std::uint32_t>(result);
++        }
++            return;
++        }
++        if (call.kind == 1) {  // close
++            std::erase_if(io::g_files, [&](const auto &kv) { return kv.second.driver && kv.second.file_obj == call.file_obj; });
++            kernel::free(call.file_obj);
++        }
++        c.r[2] = static_cast<std::uint32_t>(result);
++    });
+     g_added_boot = g_added_back;
+     g_deleted_boot = g_deleted_back;
+ }
+@@ -340,6 +679,16 @@ void state(ps2::state::Stream &s) {
+         s.pod(f.position);
+         s.vec(f.memory);
+         s.pod(f.in_memory);
++        s.pod(f.driver);
++        s.pod(f.file_obj);
++        s.pod(f.ops);
++    });
++    // The devices the game added with AddDrv: their names and the iop_device_t
++    // addresses in IOP memory, which the state restores with the rest of RAM.
++    // Without them a loaded state cannot route mc0: and the like to its driver.
++    s.vec(g_devices, [&s](Device &d) {
++        s.str(d.name);
++        s.pod(d.address);
+     });
+ }
+ 
+diff --git a/runtime/src/iop/io.hpp b/runtime/src/iop/io.hpp
+index 8fe15d9..ec96cf3 100644
+--- a/runtime/src/iop/io.hpp
++++ b/runtime/src/iop/io.hpp
+@@ -11,12 +11,17 @@ namespace ps2::iop::io {
+ 
+ void state(ps2::state::Stream &s);
+ 
++bool netcnf(const std::string &path);
+ int open(const std::string &path, std::uint32_t flags);
+ int close(int fd);
+ int read(int fd, std::uint8_t *out, std::uint32_t size);
+ int write(int fd, const std::uint8_t *data, std::uint32_t size);
+ std::int64_t seek(int fd, std::int64_t offset, int whence);
+ bool stat(const std::string &path, std::uint32_t &mode, std::uint32_t &size);
++int dopen(const std::string &path);
++int dclose(int fd);
++bool dread(int fd, std::string &name, bool &folder, std::uint32_t &size);
++int remove(const std::string &path);
+ void reset();
+ 
+ }
+diff --git a/runtime/src/iop/kernel.cpp b/runtime/src/iop/kernel.cpp
+index 22fde03..d265f41 100644
+--- a/runtime/src/iop/kernel.cpp
++++ b/runtime/src/iop/kernel.cpp
+@@ -151,6 +151,8 @@ void link_imports(std::uint32_t base, std::uint32_t size) {
+             const std::uint32_t index = w1 & 0xFFFFu;
+             if (guest != g_libraries.end()) {
+                 const std::uint32_t target = ram32(guest->second + 20 + index * 4);
++                if (std::getenv("PS2_TRACE_IMPORTS"))
++                    std::fprintf(stderr, "[iop] import %s #%u -> 0x%08X\n", library.c_str(), index, target);
+                 set_ram32(stub, 0x08000000u | ((target >> 2) & 0x03FFFFFFu));
+                 set_ram32(stub + 4, 0);
+             } else {
+@@ -774,7 +776,7 @@ std::int32_t load_module_buffer(const std::vector<std::uint8_t> &data, const std
+     if (hle != g_hle_modules.end()) {
+         if (g_trace_modules) std::fprintf(stderr, "[iop] %s handled natively\n", name.c_str());
+         const int id = g_next_module++;
+-        g_modules[id] = Module{id, name, 0, 0, 0, 0};
++        g_modules[id] = Module{id, name, 0, 0, 0, 0, 0};
+         if (hle->second) hle->second();
+         if (done) done(id, 0);
+         return id;
+@@ -818,6 +820,7 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
+         return -1;
+     }
+     const std::uint32_t entry = elf.u32(std::uint64_t{iopmod} + 4), gp = elf.u32(std::uint64_t{iopmod} + 8);
++    const std::uint16_t version = elf.u16(std::uint64_t{iopmod} + 24);
+     const std::uint64_t sizes = std::uint64_t{elf.u32(std::uint64_t{iopmod} + 12)} + elf.u32(std::uint64_t{iopmod} + 16) + elf.u32(std::uint64_t{iopmod} + 20);
+     const std::uint64_t whole = std::max<std::uint64_t>(mem_size, sizes);
+     // ELF spec: the file contents (p_filesz) lie inside the file and are no larger than the segment in memory; and the module has
+@@ -836,17 +839,22 @@ std::int32_t link_module(const std::vector<std::uint8_t> &data, const std::strin
+         kernel::free(base);
+         return refuse("a section header or relocation table lies past the end of the file");
+     }
++    if (std::getenv("PS2_TRACE_IMPORTS"))
++        std::fprintf(stderr, "[iop] link %s at 0x%08X size 0x%X\n", name.c_str(), base, total);
+     link_imports(base, total);
+ 
+-    // A module the EE sent as a buffer has no file name: it is known by the name in its own header (the iopmod record, version first,
+-    // then the name), which is what SearchModuleByName looks for (Tekken 5 asks the IOP for "mcserv" before it starts the memory card).
++    // A module is known by the name in its own header (the iopmod record, version first, then the name), which is what
++    // SearchModuleByName looks for. The file name can differ: the disc's EZENTCTL.IRX calls itself "eznetctl_eenet" and Spy vs. Spy
++    // searches for that name before it uses the network. A buffer has no file name at all, so the header has to answer for it too.
+     std::string module_name = name;
+-    if (path == "buffer" && iopmod + 26 < data.size()) {
++    if (iopmod + 26 < data.size()) {
+         const char *text = reinterpret_cast<const char *>(data.data() + iopmod + 26);
+-        module_name.assign(text, strnlen(text, std::min<std::size_t>(data.size() - iopmod - 26, 56)));
++        const std::size_t length = strnlen(text, std::min<std::size_t>(data.size() - iopmod - 26, 56));
++        const bool printable = length > 0 && std::all_of(text, text + length, [](char c) { return c >= 0x20 && c < 0x7F; });
++        if (printable) module_name.assign(text, length);
+     }
+     const int id = g_next_module++;
+-    g_modules[id] = Module{id, module_name, base, total, base + entry, base + gp};
++    g_modules[id] = Module{id, module_name, base, total, base + entry, base + gp, version};
+     g_module_paths[id] = path;
+     if (g_trace_modules) std::fprintf(stderr, "[iop] module %d %s at 0x%08X size 0x%X entry 0x%08X\n", id, module_name.c_str(), base, total, base + entry);
+     return id;
+@@ -953,6 +961,7 @@ void state(ps2::state::Stream &s) {
+         s.pod(m.size);
+         s.pod(m.entry);
+         s.pod(m.gp);
++        s.pod(m.version);
+     });
+     s.string_map(g_libraries, [&s](std::uint32_t &table) { s.pod(table); });
+     s.map(g_used);
+diff --git a/runtime/src/iop/kernel.hpp b/runtime/src/iop/kernel.hpp
+index 00901a4..4016189 100644
+--- a/runtime/src/iop/kernel.hpp
++++ b/runtime/src/iop/kernel.hpp
+@@ -69,6 +69,7 @@ enum JobKind : std::uint32_t {
+     kJobFsvIopRead,
+     kJobSifDmaCallback,
+     kJobSifReply,
++    kJobDev9,
+     kJobCount
+ };
+ struct Job {
+@@ -110,6 +111,7 @@ struct Module {
+     int id;
+     std::string name;
+     std::uint32_t base, size, entry, gp;
++    std::uint16_t version = 0;
+ };
+ const std::map<int, Module> &modules();
+ std::string wait_words(const Thread &t);  // what a thread does or waits for, in words (libs.cpp)
+diff --git a/runtime/src/iop/libs.cpp b/runtime/src/iop/libs.cpp
+index f0a122a..e1061df 100644
+--- a/runtime/src/iop/libs.cpp
++++ b/runtime/src/iop/libs.cpp
+@@ -1348,9 +1348,12 @@ void install_modload() {
+         auto it = modules().find(static_cast<int>(arg(c, 0)));
+         if (it == modules().end()) { c.r[2] = static_cast<std::uint32_t>(kErrorUnknownModule); return; }
+         const std::uint32_t p = arg(c, 1);
+-        fill_ram("modload ReferModuleStatus", p, 0, 0x50);
++        // ModuleStatus (ps2sdk iop/system/modload/include/xmodload.h): name[56], version u16, flags u16, id, entry, gp, text address
++        // and size, data and bss sizes. ENT_SMAP reads version here to accept a DEV9 driver of 2.4 or later.
++        fill_ram("modload ReferModuleStatus", p, 0, 0x58);
+         put_ram("modload ReferModuleStatus", p, it->second.name.c_str(), std::min<std::size_t>(it->second.name.size(), 55));
+-        write32(p + 0x38, static_cast<std::uint32_t>(it->first));
++        write16(p + 0x38, it->second.version);
++        write32(p + 0x3C, static_cast<std::uint32_t>(it->first));
+         write32(p + 0x40, it->second.entry);
+         write32(p + 0x44, it->second.gp);
+         write32(p + 0x48, it->second.base);
+diff --git a/runtime/src/iop/net.cpp b/runtime/src/iop/net.cpp
+new file mode 100644
+index 0000000..b3231dc
+--- /dev/null
++++ b/runtime/src/iop/net.cpp
+@@ -0,0 +1,215 @@
++#include "net.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++// The relay is plain UDP over IPv4. Windows builds keep the adapter usable but
++// unconnected: the port targets Linux, and Winsock would add a second start-up
++// and teardown path that nothing here can test.
++#if !defined(_WIN32)
++
++#include <arpa/inet.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++namespace ps2::iop::net {
++namespace {
++
++constexpr const char *kMagic = "SPV1";  // Spy vs. Spy relay
++constexpr unsigned kMagicSize = 4, kIdSize = 8, kHeaderSize = kMagicSize + kIdSize;
++constexpr std::uint16_t kDefaultPort = 36543;
++
++int g_fd = -1;
++std::uint8_t g_id[kIdSize] = {};
++std::vector<sockaddr_in> g_peers;
++bool g_told = false;
++
++// The game may build its frames with a MAC that is the same on every copy: its
++// own stack caches one at boot, and a save state carries that cache. PS2_MAC is
++// applied to the frames on the way out (and to the addresses on the way in) so
++// two copies still look like two adapters. The address the game itself uses is
++// learned from its first frame.
++std::uint8_t g_mac[6] = {};
++std::uint8_t g_game_mac[6] = {};
++bool g_have_mac = false, g_have_game_mac = false;
++
++void read_mac() {
++    const char *text = std::getenv("PS2_MAC");
++    unsigned b[6];
++    if (!text || std::sscanf(text, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return;
++    for (unsigned i = 0; i < 6; i++) g_mac[i] = static_cast<std::uint8_t>(b[i]);
++    g_have_mac = true;
++}
++
++bool is_arp(const std::uint8_t *frame, std::uint32_t length) {
++    return length >= 42 && frame[12] == 0x08 && frame[13] == 0x06;
++}
++
++// A frame leaving the console: its source address, and the sender field of an
++// ARP packet, become PS2_MAC.
++void rewrite_out(std::uint8_t *frame, std::uint32_t length) {
++    if (length < 14) return;
++    const std::uint16_t type = static_cast<std::uint16_t>((frame[12] << 8) | frame[13]);
++    // The adapter's own loopback self test sends a made-up frame before the
++    // driver's address is known; only IP and ARP say what the stack uses.
++    const bool ip = type == 0x0800 || type == 0x86DD;
++    if (!g_have_game_mac && (ip || is_arp(frame, length))) {
++        std::memcpy(g_game_mac, frame + 6, sizeof g_game_mac);
++        g_have_game_mac = true;
++    }
++    if (!g_have_mac) return;
++    std::memcpy(frame + 6, g_mac, sizeof g_mac);
++    if (is_arp(frame, length) && length >= 28) std::memcpy(frame + 22, g_mac, sizeof g_mac);
++}
++
++// A frame arriving for our address is handed to the game under the address it
++// believes it has.
++void rewrite_in(std::uint8_t *frame, std::uint32_t length) {
++    if (!g_have_mac || !g_have_game_mac || length < 12) return;
++    if (std::memcmp(frame, g_mac, sizeof g_mac) == 0) std::memcpy(frame, g_game_mac, sizeof g_game_mac);
++    if (is_arp(frame, length) && length >= 38 && std::memcmp(frame + 32, g_mac, sizeof g_mac) == 0)
++        std::memcpy(frame + 32, g_game_mac, sizeof g_game_mac);
++}
++
++std::uint16_t port_from_env() {
++    const char *text = std::getenv("PS2_NET_PORT");
++    if (!text || !*text) return kDefaultPort;
++    const long value = std::strtol(text, nullptr, 10);
++    return value > 0 && value < 65536 ? static_cast<std::uint16_t>(value) : kDefaultPort;
++}
++
++// A peer list of "host[:port]" separated by commas. Without one, broadcast on
++// the local segment. The limited broadcast reaches a second copy on this
++// machine as well, so one destination is enough: asking for both the limited
++// and the loopback broadcast delivered every frame twice, and the game's lobby
++// state machine took the duplicates as two peers.
++void parse_peers(std::uint16_t port) {
++    const char *text = std::getenv("PS2_NET_PEERS");
++    if (!text || !*text) {
++        sockaddr_in peer{};
++        peer.sin_family = AF_INET;
++        peer.sin_port = htons(port);
++        inet_pton(AF_INET, "255.255.255.255", &peer.sin_addr);
++        g_peers.push_back(peer);
++        return;
++    }
++    std::string all(text);
++    std::size_t start = 0;
++    while (start <= all.size()) {
++        const std::size_t comma = all.find(',', start);
++        std::string item = all.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
++        if (!item.empty()) {
++            std::uint16_t at = port;
++            const std::size_t colon = item.rfind(':');
++            if (colon != std::string::npos) {
++                at = static_cast<std::uint16_t>(std::strtoul(item.c_str() + colon + 1, nullptr, 10));
++                item.resize(colon);
++            }
++            sockaddr_in peer{};
++            peer.sin_family = AF_INET;
++            peer.sin_port = htons(at);
++            if (inet_pton(AF_INET, item.c_str(), &peer.sin_addr) == 1) g_peers.push_back(peer);
++        }
++        if (comma == std::string::npos) break;
++        start = comma + 1;
++    }
++}
++
++void make_id() {
++    // Not a security boundary, only a way to recognise our own broadcasts.
++    std::FILE *f = std::fopen("/dev/urandom", "rb");
++    if (f) {
++        if (std::fread(g_id, 1, sizeof g_id, f) != sizeof g_id) std::memset(g_id, 0, sizeof g_id);
++        std::fclose(f);
++    }
++    if (!g_id[0] && !g_id[1]) {
++        const std::uint64_t seed = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&g_fd)) ^ 0x9E3779B97F4A7C15ull;
++        std::memcpy(g_id, &seed, sizeof g_id);
++    }
++}
++
++bool open_socket() {
++    if (g_fd >= 0) return true;
++    const std::uint16_t port = port_from_env();
++    g_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
++    if (g_fd < 0) {
++        std::fprintf(stderr, "[net] no UDP socket for the network adapter: %s\n", std::strerror(errno));
++        return false;
++    }
++    const int one = 1;
++    ::setsockopt(g_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
++#ifdef SO_REUSEPORT
++    ::setsockopt(g_fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
++#endif
++    ::setsockopt(g_fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
++    sockaddr_in self{};
++    self.sin_family = AF_INET;
++    self.sin_addr.s_addr = htonl(INADDR_ANY);
++    self.sin_port = htons(port);
++    if (::bind(g_fd, reinterpret_cast<sockaddr *>(&self), sizeof self) < 0) {
++        std::fprintf(stderr, "[net] cannot listen on UDP port %u: %s\n", port, std::strerror(errno));
++        ::close(g_fd);
++        g_fd = -1;
++        return false;
++    }
++    const int flags = ::fcntl(g_fd, F_GETFL, 0);
++    ::fcntl(g_fd, F_SETFL, flags | O_NONBLOCK);
++    make_id();
++    read_mac();
++    parse_peers(port);
++    if (!g_told) {
++        g_told = true;
++        std::fprintf(stderr, "[net] network adapter relay on UDP port %u, %zu peer%s\n", port, g_peers.size(),
++                     g_peers.size() == 1 ? "" : "s");
++    }
++    return true;
++}
++
++}  // namespace
++
++bool active() { return g_fd >= 0; }
++
++void transmit(const std::uint8_t *frame, std::uint32_t length) {
++    if (!open_socket() || length == 0 || length > 1600) return;
++    std::uint8_t packet[1600 + kHeaderSize];
++    std::memcpy(packet, kMagic, kMagicSize);
++    std::memcpy(packet + kMagicSize, g_id, kIdSize);
++    std::memcpy(packet + kHeaderSize, frame, length);
++    rewrite_out(packet + kHeaderSize, length);
++    const std::size_t total = kHeaderSize + length;
++    for (const sockaddr_in &peer : g_peers)
++        (void)::sendto(g_fd, packet, total, 0, reinterpret_cast<const sockaddr *>(&peer), sizeof peer);
++}
++
++void poll(void (*sink)(const std::uint8_t *frame, std::uint32_t length)) {
++    if (!open_socket()) return;
++    std::uint8_t packet[2048];
++    while (true) {
++        const ssize_t got = ::recv(g_fd, packet, sizeof packet, 0);
++        if (got <= 0) return;
++        if (got < static_cast<ssize_t>(kHeaderSize) + 14) continue;
++        if (std::memcmp(packet, kMagic, kMagicSize) != 0) continue;         // not ours
++        if (std::memcmp(packet + kMagicSize, g_id, kIdSize) == 0) continue;  // our own broadcast
++        const std::uint32_t length = static_cast<std::uint32_t>(got) - kHeaderSize;
++        if (length < 14 || length > 1600) continue;
++        rewrite_in(packet + kHeaderSize, length);
++        sink(packet + kHeaderSize, length);
++    }
++}
++
++}  // namespace ps2::iop::net
++
++#else  // _WIN32
++
++namespace ps2::iop::net {
++bool active() { return false; }
++void transmit(const std::uint8_t *, std::uint32_t) {}
++void poll(void (*)(const std::uint8_t *, std::uint32_t)) {}
++}  // namespace ps2::iop::net
++
++#endif
+diff --git a/runtime/src/iop/net.hpp b/runtime/src/iop/net.hpp
+new file mode 100644
+index 0000000..c02eb71
+--- /dev/null
++++ b/runtime/src/iop/net.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <cstdint>
++
++// The host side of the emulated network adapter (runtime/src/iop/dev9.cpp).
++//
++// Frames the guest's stack sends leave through a UDP socket, and frames that
++// arrive on it are handed back to the adapter as received. One socket per
++// process, relaying raw Ethernet frames, so two copies of the game on one
++// machine or on the same LAN see each other without a bridge or a root-only
++// TAP device.
++//
++// Every datagram starts with a small header carrying the sender's instance id,
++// so a process does not receive its own broadcasts back. Simple replication
++// (everything is broadcast to the peers) is enough for the two to eight
++// players this game accepts, and avoids a learning switch the way a real hub
++// would.
++namespace ps2::iop::net {
++
++// Called with each frame the guest wants sent. May be called before the first
++// poll; the socket is opened on first use.
++void transmit(const std::uint8_t *frame, std::uint32_t length);
++
++// Hands every frame that arrived from the host to `sink`, in arrival order.
++void poll(void (*sink)(const std::uint8_t *frame, std::uint32_t length));
++
++// True when a relay socket is open (used only for the one-time log line).
++bool active();
++
++}  // namespace ps2::iop::net
+diff --git a/runtime/src/iop/sif.cpp b/runtime/src/iop/sif.cpp
+index 5fc7363..1f105a6 100644
+--- a/runtime/src/iop/sif.cpp
++++ b/runtime/src/iop/sif.cpp
+@@ -1482,6 +1482,7 @@ void install_servers() {
+         // SearchModuleByName: the id of a module that is loaded (the name sits after two words), else "unknown module".
+         if (method == 0x09) {
+             const std::string name = ee_text(args + 8, 252);
++            std::fprintf(stderr, "[loadfile] search module by name \"%s\"\n", name.c_str());
+             std::int32_t found = -202;
+             for (const auto &[id, m] : iop::kernel::modules()) {
+                 if (m.name.size() != name.size()) continue;
+diff --git a/runtime/src/iop/sio2.cpp b/runtime/src/iop/sio2.cpp
+index 2162bf4..6a983be 100644
+--- a/runtime/src/iop/sio2.cpp
++++ b/runtime/src/iop/sio2.cpp
+@@ -139,6 +139,9 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
+     Pad &p = g_pads[port];
+     Feel &f = g_feel[port];
+     const std::uint8_t cmd = in.size() > 1 ? in[1] : 0;
++    if (p.buttons && std::getenv("PS2_TRACE_PAD"))
++        std::fprintf(stderr, "[pad] frame %llu port %d buttons 0x%04X\n",
++                     static_cast<unsigned long long>(frame_count()), port, p.buttons);
+     auto put = [&](std::size_t i, std::uint8_t v) {
+         if (i < out_size) g_out[at + i] = v;
+     };

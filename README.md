@@ -27,10 +27,15 @@ your own disc, as a raw `.iso` or inside a `.zip` or `.7z`.
 | Save and load | Works |
 | Widescreen and 2x resolution | Works |
 | Local multiplayer | Two players only, untested |
-| LAN and online multiplayer | Not possible, see below |
+| LAN multiplayer | adapter and lobby work; the session list stays empty |
+| Online matchmaking | Not possible, the service is gone |
 
 The port is slower than PCSX2 in most scenes. Measured frame rates, memory use
 and known limits are in [docs/status.md](docs/status.md).
+
+The intro films last over three minutes. `scripts/play.sh` presses Start for
+you and lands on Spy Files in about one, and `--no-skip-intro` plays them. The
+runtime itself starts in about 60 ms; the wait is the game's own video.
 
 ## Requirements
 
@@ -111,14 +116,58 @@ are in [docs/controls.md](docs/controls.md).
 
 ## Multiplayer
 
-The runtime opens two controller ports and no multitap. Local split screen with
-two controllers is therefore the only multiplayer path, and it is untested.
+### Split screen
 
-LAN and online modes cannot work. The runtime has no network adapter (DEV9)
-emulation, so the game cannot find a usable network configuration and has
-nothing to send traffic through. Creating a configuration file on the memory
-card would not change that. Three or four local players need a multitap, which
-is also not emulated.
+Two controllers on one machine. Three or four local players need a multitap,
+which the runtime does not emulate.
+
+### LAN
+
+The network adapter is emulated: DEV9 with the SPEED/SMAP Ethernet chip, down
+to its registers. The game's own IOP drivers (`DEV9.IRX`, `ENT_DEVM.IRX`,
+`ENT_SMAP.IRX`, `EENETCTL.IRX`, `EZNETCTL.IRX`) run unmodified and find the
+adapter. The game reaches MULTIPLAYER, LAN and its CURRENT GAMES screen, and two
+copies exchange its discovery traffic through a small UDP relay instead of a
+cable.
+
+**Joining a game does not work yet.** With two copies on one relay both stay at
+CURRENT GAMES (0). Both send the game's probe every two seconds and both
+receive the other's: the adapter, the IOP driver and the relay carry the frames,
+and the driver takes them out of its receive ring. But the game's EE-side stack
+never reacts to them (an ARP request for the console's own address is not
+answered, and the EE never calls the network modules' RPC servers), so the list
+the game builds from them stays empty. Until that handover is understood, LAN
+multiplayer is not playable, and the steps below only take you as far as the
+lobby.
+
+Two copies on one machine:
+
+```sh
+./scripts/play.sh --lan 192.168.80.50
+./scripts/play.sh --lan 192.168.80.51
+```
+
+`--lan` writes the network settings the game expects into
+`games/<name>/netcnf/<address>` with `scripts/netcnf.py` and points the runtime
+at that folder, so the console browser's setup screen is not needed. Each copy
+gets its own address, its own memory card file and its own MAC (the last octet
+of the address unless `--mac` is given); the MAC is also written into the frames
+the runtime relays, so two copies on one machine look like two adapters.
+
+Across machines, keep the same relay port (default 36543) on one network, or
+name the peers:
+
+```sh
+./scripts/play.sh --lan 192.168.80.50 --lan-peers 192.168.80.51
+```
+
+The relay is a hub, not a switch: every frame goes to every peer, there is no
+NAT and no IPv6, and only frames the game's own stack sends are carried. A save
+state carries the network stack of the console it was taken on, MAC included,
+so use separate state files (or separate boots) per copy.
+
+The ONLINE menu needs Take-Two's matchmaking service, which is gone, so it
+cannot work.
 
 ## Why the disc check
 
@@ -138,7 +187,12 @@ menu entry use the same build.
 
 Changes to the recompiler itself belong upstream. If one has to be carried here
 before it lands, it goes in `patches/upstream/` as a text patch and is applied
-on top of the pin.
+on top of the pin. `scripts/export-patches.sh` writes those patches from a
+vendor tree that has the change.
+
+The network adapter is such a change: `patches/upstream/0001-network-adapter.patch`
+adds DEV9, the SPEED/SMAP Ethernet chip and the host UDP relay. The settings
+folder is not committed either; `scripts/netcnf.py` writes it from an address.
 
 ## Troubleshooting
 
